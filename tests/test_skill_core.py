@@ -461,6 +461,12 @@ class TestSurgicalChildKiller(unittest.TestCase):
     def test_never_kills_gh_run_watch(self):
         self.assertFalse(ok.is_safe_to_kill("gh run watch 123456789"))
 
+    def test_never_kills_gh_run_view(self):
+        # gh run view is a tight CI-poll pattern (root cause of W2b attempt-1 stall);
+        # must not be classified as a hung network child eligible for SIGTERM.
+        self.assertFalse(ok.is_safe_to_kill("gh run view 53025858007"))
+        self.assertFalse(ok.is_safe_to_kill("gh run view 53025858007 --json status"))
+
     def test_never_kills_gh_pr_checks(self):
         self.assertFalse(ok.is_safe_to_kill("gh pr checks 42"))
 
@@ -473,6 +479,10 @@ class TestSurgicalChildKiller(unittest.TestCase):
 
     def test_is_legit_long_cmd_pytest(self):
         self.assertTrue(ok.is_legit_long_cmd("python3 -m pytest tests/"))
+
+    def test_is_legit_long_cmd_gh_run_view(self):
+        # gh run view is a legit CI-poll — freeze-kick must not fire while it's active
+        self.assertTrue(ok.is_legit_long_cmd("gh run view 53025858007 --json status"))
 
     def test_is_legit_long_cmd_curl_is_not_legit(self):
         # curl is a network wait, NOT a legit long build/test command

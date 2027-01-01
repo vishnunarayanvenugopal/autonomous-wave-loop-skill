@@ -284,7 +284,7 @@ SAFE_TO_KILL_PATTERNS = ("curl ", "wget ", "port-forward", "nc ", "netcat ")
 NEVER_KILL_PATTERNS = (
     "go test", "go build", "pytest", "cargo test", "cargo build",
     "docker build", "docker push", "npm run", "npm test",
-    "gh run watch", "gh pr checks", "gh run list",
+    "gh run watch", "gh run view", "gh run list", "gh pr checks",
     "make ", "make\t", "git ", "git\t",
 )
 
