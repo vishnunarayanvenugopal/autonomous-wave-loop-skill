@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd.plist.template — macOS LaunchAgent for autonomous-wave-loop self-heal.
+
+  Replace all {{PLACEHOLDER}} values with your actual paths, then install:
+      cp launchd.plist.template ~/Library/LaunchAgents/com.autonomous-wave-loop.ensure.plist
+      # Edit the file to fill in your paths
+      launchctl load ~/Library/LaunchAgents/com.autonomous-wave-loop.ensure.plist
+
+  To unload (once all overnight work is complete):
+      launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.autonomous-wave-loop.ensure.plist
+
+  Interval: 300 seconds (5 minutes). The script is idempotent and exits
+  immediately if all waves are done or the DB does not yet exist.
+-->
+<plist version="1.0">
+<dict>
+    <!-- Must match the filename (without .plist) -->
+    <key>Label</key>
+    <string>com.autonomous-wave-loop.ensure</string>
+
+    <!-- Command to run: bash ensure_daemons.sh -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <!-- Replace with the absolute path to ensure_daemons.sh -->
+        <string>{{ABSOLUTE_PATH_TO_SCRIPTS}}/ensure_daemons.sh</string>
+    </array>
+
+    <!-- Run every 5 minutes -->
+    <key>StartInterval</key>
+    <integer>300</integer>
+
+    <!-- Start immediately when the plist is loaded -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Log stdout here -->
+    <key>StandardOutPath</key>
+    <!-- Replace with your work dir -->
+    <string>{{WORK_DIR}}/logs/launchd_ensure.log</string>
+
+    <!-- Log stderr here -->
+    <key>StandardErrorPath</key>
+    <string>{{WORK_DIR}}/logs/launchd_ensure_err.log</string>
+
+    <!-- Environment variables available to the script -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- Override work dir if not the default ~/.autonomous-loop -->
+        <key>AUTONOMOUS_LOOP_WORK_DIR</key>
+        <string>{{WORK_DIR}}</string>
+
+        <!-- Python interpreter to use -->
+        <key>AUTONOMOUS_LOOP_PYTHON</key>
+        <string>{{PYTHON_PATH}}</string>
+
+        <!-- Keep command shims first in PATH if you use them -->
+        <key>PATH</key>
+        <string>{{SHIMS_BIN}}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <!-- Working directory for the script -->
+    <key>WorkingDirectory</key>
+    <string>{{WORK_DIR}}</string>
+
+    <!-- Do not throttle rapid restarts (the script is idempotent) -->
+    <key>ThrottleInterval</key>
+    <integer>0</integer>
+
+    <!-- Restart if the script itself crashes (unlikely, but safe) -->
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>

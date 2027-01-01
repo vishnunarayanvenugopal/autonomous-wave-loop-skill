@@ -1,0 +1,173 @@
+# autonomous-wave-loop configuration example
+# Copy to config.yaml and customize. All paths support ~ expansion.
+
+# ─── Project ────────────────────────────────────────────────────────────────
+project:
+  name: "my-project"
+  work_dir: "~/.autonomous-loop"       # SQLite DBs, checkpoints, cache
+  log_dir:  "~/.autonomous-loop/logs"  # Supervisor and observer logs
+  scratch_dir: "~/.autonomous-loop"    # Shared fast context cache location
+
+# ─── Wave defaults ──────────────────────────────────────────────────────────
+waves:
+  timeout_sec:  2700    # 45 min per wave; use 3600 for complex waves
+  max_attempts: 3       # Supervisor marks FAILED after this many attempts
+
+# ─── Provider chains ────────────────────────────────────────────────────────
+# Each role has an ordered list of providers. The router tries the first
+# non-cooldown provider. Add as many fallbacks as needed.
+providers:
+
+  # Worker: the main implementation model. Use a strong coding model.
+  worker:
+    - id:   primary
+      type: claude_cli
+      cmd:
+        - claude
+        - --dangerously-skip-permissions
+        - --model
+        - claude-opus-4-8
+        - -p
+    - id:   secondary
+      type: generic
+      cmd:
+        - opencode
+        - run
+        - -m
+        - your-fallback-provider/strong-model
+
+  # Observer: the 8-minute check-in model. Use a fast/cheap model.
+  observer:
+    - id:   primary
+      type: claude_cli
+      cmd:
+        - claude
+        - --model
+        - claude-haiku-4-5
+        - -p
+    - id:   secondary
+      type: generic
+      cmd:
+        - opencode
+        - run
+        - -m
+        - your-fallback-provider/fast-model
+
+  # Optimizer: the 30-minute read-only frontier optimizer. Use a reasoning model.
+  optimizer:
+    - id:   primary
+      type: claude_cli
+      cmd:
+        - claude
+        - --dangerously-skip-permissions
+        - --model
+        - claude-opus-4-8
+        - -p
+    - id:   secondary
+      type: generic
+      cmd:
+        - opencode
+        - run
+        - -m
+        - your-fallback-provider/frontier-model
+
+  # Critic: the adversarial critic wave. Use a frontier reasoning model.
+  critic:
+    - id:   primary
+      type: claude_cli
+      cmd:
+        - claude
+        - --dangerously-skip-permissions
+        - --model
+        - claude-opus-4-8
+        - -p
+
+# ─── Cooldown settings ──────────────────────────────────────────────────────
+cooldowns:
+  plan_limit_fallback_sec: 5400   # Fallback cooldown (90 min) if reset time unparseable
+  rate_limit_base_sec:     60     # Base backoff for 429 rate limits
+  rate_limit_max_sec:      900    # Max backoff cap for 429 rate limits
+  outage_sec:              300    # Cooldown for 5xx outages
+  auth_expired_sec:        600    # Cooldown for auth expiry events
+  all_exhausted_sleep_sec: 60     # Min sleep when all providers on cooldown
+
+# ─── Timeouts & thresholds ──────────────────────────────────────────────────
+timeouts:
+  stuck_child_sec:      240   # Kill hung network child after this many seconds idle
+  stuck_worker_sec:     420   # Kick frozen worker after this many seconds idle
+  observer_checkin_sec: 480   # 8-min LLM observer check-in interval
+  long_wave_checkin_sec: 2100 # Always check in if wave runs longer than this
+  optimizer_interval_sec: 1800  # 30-min optimizer spawn interval
+  optimizer_timeout_sec:  480   # Max runtime for a single optimizer invocation
+  mtime_stall_sec:       180   # Silent hang: mtime not advancing for this long
+
+# ─── Rescue settings ────────────────────────────────────────────────────────
+rescue:
+  max_timeout_rescues: 2  # Max number of rc=124 auto-rescues per wave
+  # NEVER rescue rc=98 (contract/gate fail) or rc=99 (tamper detected)
+
+# ─── SHA-256 gate locks ─────────────────────────────────────────────────────
+gates:
+  # List files that must never be modified by an agent. If modified,
+  # the supervisor reverts the file and marks the attempt rc=99 (TAMPER).
+  locked_files: []
+  # Example:
+  # - path: "./verification/gate_check.py"
+  #   sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+# ─── Observer time profiler buckets ─────────────────────────────────────────
+# Tool names and command substrings are matched case-insensitively.
+time_buckets:
+  external_ci_release:
+    tool_names: []
+    cmd_patterns:
+      - "gh pr checks"
+      - "gh run watch"
+      - "gh run list"
+      - "gh run view"
+      - "gh pr merge"
+      - "release workflow"
+  infra_deploy_rollout:
+    tool_names: []
+    cmd_patterns:
+      - "kubectl"
+      - "helm "
+      - "rollout status"
+      - "port-forward"
+      - "docker push"
+  external_service_api_wait:
+    tool_names: []
+    cmd_patterns:
+      - "/api/"
+      - "sleep "
+      - "poll "
+  local_tests_gates:
+    tool_names: []
+    cmd_patterns:
+      - "go test"
+      - "go build"
+      - "pytest"
+      - "cargo test"
+      - "npm test"
+      - "make test"
+  repo_exploration_reads:
+    tool_names:
+      - "read"
+      - "grep"
+      - "glob"
+      - "ls"
+    cmd_patterns:
+      - "git show"
+      - "git diff"
+      - "git log"
+      - "git status"
+      - "cat "
+      - "find "
+      - "grep "
+  llm_reasoning_edits:
+    # Catch-all — anything not matched by the above
+    tool_names:
+      - "edit"
+      - "write"
+      - "multiedit"
+    cmd_patterns: []

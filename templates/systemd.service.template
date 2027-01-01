@@ -1,0 +1,83 @@
+# systemd.service.template — Linux systemd user units for autonomous-wave-loop self-heal.
+#
+# This file contains TWO unit file templates separated by comments:
+#   1. autonomous-wave-loop-ensure.service
+#   2. autonomous-wave-loop-ensure.timer
+#
+# Installation:
+#   mkdir -p ~/.config/systemd/user
+#
+#   # Create the service unit
+#   cp this file (service section) ~/.config/systemd/user/autonomous-wave-loop-ensure.service
+#   # Edit: replace {{PLACEHOLDERS}} with your actual paths
+#
+#   # Create the timer unit
+#   cp this file (timer section) ~/.config/systemd/user/autonomous-wave-loop-ensure.timer
+#   # Edit: replace {{PLACEHOLDERS}} with your actual paths
+#
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now autonomous-wave-loop-ensure.timer
+#
+# To disable (once all waves are done):
+#   systemctl --user disable --now autonomous-wave-loop-ensure.timer
+#
+# ─── SERVICE UNIT (save as autonomous-wave-loop-ensure.service) ─────────────
+
+[Unit]
+Description=Autonomous Wave Loop — Ensure daemons are running
+Documentation=file://{{ABSOLUTE_PATH_TO_SKILL}}/README.md
+After=network.target
+
+[Service]
+Type=oneshot
+# Replace with the absolute path to ensure_daemons.sh
+ExecStart=/bin/bash {{ABSOLUTE_PATH_TO_SCRIPTS}}/ensure_daemons.sh
+
+# Environment variables
+Environment="AUTONOMOUS_LOOP_WORK_DIR={{WORK_DIR}}"
+Environment="AUTONOMOUS_LOOP_PYTHON={{PYTHON_PATH}}"
+# Keep command shims first in PATH if you use them
+Environment="PATH={{SHIMS_BIN}}:/usr/local/bin:/usr/bin:/bin"
+
+WorkingDirectory={{WORK_DIR}}
+
+StandardOutput=append:{{WORK_DIR}}/logs/systemd_ensure.log
+StandardError=append:{{WORK_DIR}}/logs/systemd_ensure_err.log
+
+# Allow the daemons spawned by ensure_daemons.sh to outlive this transient unit
+RemainAfterExit=no
+KillMode=process
+
+[Install]
+WantedBy=default.target
+
+# ─── END SERVICE UNIT ────────────────────────────────────────────────────────
+
+# ─── TIMER UNIT (save as autonomous-wave-loop-ensure.timer) ──────────────────
+
+# [Unit]
+# Description=Autonomous Wave Loop — 5-minute self-heal timer
+# Requires=autonomous-wave-loop-ensure.service
+#
+# [Timer]
+# # Run 60 seconds after boot, then every 300 seconds
+# OnBootSec=60
+# OnUnitActiveSec=300
+# Unit=autonomous-wave-loop-ensure.service
+# Persistent=true
+# AccuracySec=30
+#
+# [Install]
+# WantedBy=timers.target
+
+# ─── END TIMER UNIT ──────────────────────────────────────────────────────────
+
+# ─── OPTIONAL: sleep inhibitor service (if systemd-inhibit is not available) ─
+# If you want finer sleep inhibition control, add this to your service:
+#
+# ExecStartPre=/bin/bash -c 'systemd-inhibit --what=sleep:handle-lid-switch \
+#   --who=autonomous-wave-loop --why="Running autonomous agent waves" \
+#   --mode=block sleep infinity &'
+#
+# Alternatively, wrap each daemon invocation in ensure_daemons.sh with
+# systemd-inhibit as shown in that script.
