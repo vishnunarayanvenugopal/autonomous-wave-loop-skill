@@ -1,6 +1,6 @@
 ---
 name: autonomous-wave-loop
-version: v1.3.0
+version: v1.4.0
 description: >
   Orchestrates multi-hour, overnight, or iterative autonomous coding agent
   loops using a durable SQLite wave state machine with observer/kicker daemons,
@@ -41,7 +41,7 @@ description: >
 ## Capability Index (Machine-Scannable)
 
 **Skill name:** `autonomous-wave-loop`  
-**Version:** v1.2.0  
+**Version:** v1.4.0  
 **Language:** Python 3.9+ (stdlib only — no pip install required)  
 **State store:** SQLite (WAL mode, crash-safe)  
 **Platforms:** macOS (launchd + caffeinate) · Linux (systemd + systemd-inhibit)
@@ -75,6 +75,11 @@ description: >
 | Exponential 429 backoff | `exponential_429_backoff()` in `scripts/process_guard.py` | `min(base*2^attempt, max) + jitter` |
 | Trajectory telemetry | `TrajectoryTelemetry` in `scripts/trajectory.py` | SQLite events + JSONL export + CLI summary |
 | HTML execution tree | `scripts/trajectory_html.py` | Self-contained interactive dark-theme HTML report |
+| **Secret management** | `build_provider()` in `scripts/secret_manager.py` | Pluggable SecretProvider (Keychain/SOPS/dotenvx/Infisical/none); zero plaintext |
+| **Secret redaction** | `SecretRedactor` in `scripts/secret_manager.py` | Scrubs bearer tokens, sk-*, ghp_*, AKIA/ASIA*, dynamic values from all output |
+| **OTel span exporter** | `WaveSpanExporter` in `scripts/otel_exporter.py` | gen_ai.* OTLP JSON per wave/tool; HTTP or JSONL; Arize Phoenix & Langfuse |
+| **Policy gate** | `PolicyGate` in `scripts/policy_gate.py` | allow/deny/require_approval JSON rules; OPA CLI hook; Decision Parking Lot |
+| **Adaptive scaler** | `AdaptiveWorkerScaler` in `scripts/adaptive_scaler.py` | CPU/swap-based scale 1→N; repo-disjoint ResourceLockScheduler; OOMReaper |
 
 ### CLI reference (`python3 scripts/supervisor.py`)
 

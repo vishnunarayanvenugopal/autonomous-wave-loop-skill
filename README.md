@@ -1,6 +1,6 @@
 # Autonomous Wave Loop — Overnight Autonomous Coding Agent Supervisor
 
-[![Tests: 219 passing](https://img.shields.io/badge/tests-219%20passing-brightgreen)](#)
+[![Tests: 365 passing](https://img.shields.io/badge/tests-365%20passing-brightgreen)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](#license)
 [![Python 3.9+ stdlib-only](https://img.shields.io/badge/python-3.9%2B%20stdlib--only-informational)](#)
 [![State: SQLite WAL](https://img.shields.io/badge/state-SQLite%20WAL-orange)](#)
@@ -105,6 +105,10 @@ flowchart TD
 | Process Guard | `scripts/process_guard.py` | CPU/load concurrency guard, exponential 429 backoff |
 | Trajectory Telemetry | `scripts/trajectory.py` | SQLite trajectory events, JSONL export, CLI summary |
 | HTML Execution Tree | `scripts/trajectory_html.py` | Self-contained interactive HTML report with timeline |
+| **Secret Manager** | `scripts/secret_manager.py` | Pluggable SecretProvider (Keychain/SOPS/dotenvx/Infisical/none) + output redactor |
+| **OTel Exporter** | `scripts/otel_exporter.py` | Zero-dependency GenAI OTLP JSON span exporter (Arize Phoenix / Langfuse compatible) |
+| **Policy Gate** | `scripts/policy_gate.py` | Declarative JSON policy-as-code: allow/deny/require_approval + OPA CLI hook |
+| **Adaptive Scaler** | `scripts/adaptive_scaler.py` | Resource-based auto-scaling, repo-disjoint scheduler, OOM child reaper |
 | launchd template | `templates/launchd.plist.template` | macOS 300 s self-heal timer |
 | systemd template | `templates/systemd.service.template` | Linux 300 s self-heal timer |
 
@@ -123,6 +127,49 @@ flowchart TD
 | `--recall [TOPIC]` | Recall stored facts; omit `TOPIC` to list all topics |
 | `--wave WAVE_ID` | Tag a `--remember` fact with a specific wave ID |
 | `--park-decision WAVE_ID QUESTION DEFAULT_TAKEN` | Park a non-blocking decision for async review |
+
+### `scripts/secret_manager.py`
+
+| Flag | Description |
+|:---|:---|
+| `--secret-backend` | `keychain` · `sops` · `dotenvx` · `infisical` · `none` (default) |
+| `--scrub TEXT` | Print TEXT with all secrets replaced by `[REDACTED]` |
+| `--list-env-keys` | Print injected env var names (not values) |
+
+Secrets are injected **only at child-process runtime** via environment variables — never as CLI arguments or written to plaintext files.
+
+### `scripts/otel_exporter.py`
+
+| Flag | Description |
+|:---|:---|
+| `--otlp-endpoint URL` | OTLP HTTP endpoint (e.g. `http://localhost:6006/v1/traces`) |
+| `--otlp-jsonl PATH` | Append spans as JSONL to file instead of (or in addition to) HTTP |
+| `--wave-id ID` | Wave ID for the test span |
+| `--model MODEL` | Model name for the test span |
+
+Emits standard `gen_ai.*` semantic-convention attributes. Compatible with **Arize Phoenix** and **Langfuse** OTLP endpoints.
+
+### `scripts/policy_gate.py`
+
+| Flag | Description |
+|:---|:---|
+| `--policy-file PATH` | JSON policy file (default: `policy.json`) |
+| `--wave-id ID` | Wave ID to evaluate |
+| `--wave-tags TAGS` | Comma-separated tags (e.g. `deploy,prod`) |
+| `--tool NAME` | Tool name to evaluate |
+| `--db-path PATH` | SQLite DB for parking `require_approval` decisions |
+
+Exit codes: `0` = allow, `1` = deny, `2` = require_approval (and parks decision + plays alert sound).
+
+### `scripts/adaptive_scaler.py`
+
+| Flag | Description |
+|:---|:---|
+| `--max-workers N` | Max concurrent workers (default: 4) |
+| `--load-limit F` | Load-average ceiling before pausing spawns (default: 8.0) |
+| `--swap-limit-gb F` | Swap ceiling in GB before pausing spawns (default: 4.0) |
+| `--max-child-rss-mb F` | Kill any child process exceeding this RSS (OOM reaper) |
+| `--status` | Print current scaler status as JSON |
 
 ---
 
