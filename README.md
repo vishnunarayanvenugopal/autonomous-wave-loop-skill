@@ -1,6 +1,6 @@
 # Autonomous Wave Loop — Overnight Autonomous Coding Agent Supervisor
 
-[![Tests: 106 passing](https://img.shields.io/badge/tests-106%20passing-brightgreen)](#)
+[![Tests: 157 passing](https://img.shields.io/badge/tests-157%20passing-brightgreen)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](#license)
 [![Python 3.9+ stdlib-only](https://img.shields.io/badge/python-3.9%2B%20stdlib--only-informational)](#)
 [![State: SQLite WAL](https://img.shields.io/badge/state-SQLite%20WAL-orange)](#)
@@ -99,6 +99,7 @@ flowchart TD
 | Wave Supervisor | `scripts/supervisor.py` | SQLite state machine, gate verifier, provider switcher |
 | Observer & Kicker | `scripts/observer_kicker.py` | Time profiler, child killer, freeze kicker, LLM check-in |
 | Provider Router | `scripts/provider_router.py` | Failover, cooldowns, mtime-stall detection |
+| Notifications | `scripts/notify_human.py` | Cross-platform desktop alerts (macOS/Linux), rate-limited, headless-safe |
 | Self-Heal Script | `scripts/ensure_daemons.sh` | Idempotent daemon restart under sleep inhibition |
 | PreInvocation Hook | `scripts/preinvocation_hook.py` | Injects live progress into every session |
 | launchd template | `templates/launchd.plist.template` | macOS 300 s self-heal timer |

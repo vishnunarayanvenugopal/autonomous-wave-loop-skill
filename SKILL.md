@@ -57,6 +57,7 @@ description: >
 | Cross-model review gate | `run_cross_model_review_gate()` | Requires `VERDICT: PASS` before `DONE` |
 | Live ASCII dashboard | `render_dashboard()` | `--dashboard` flag |
 | Zero-LLM spin-loop breaker | `detect_deterministic_spin_loop()` | 4× identical tool calls → kick at $0 LLM cost |
+| Cross-platform human alerts | `scripts/notify_human.py` | macOS (osascript+afplay) · Linux (notify-send+bell) · rate-limited · headless-safe |
 | PreInvocation context injection | `scripts/preinvocation_hook.py` | SessionStart / PreInvocation(invocationNum==0) |
 
 ### CLI reference (`python3 scripts/supervisor.py`)
@@ -226,6 +227,14 @@ been completed and what to do next so you never repeat already-done work.
 - **Optional Cross-Model Review Gate & Dashboard:** `PROVIDERS_REVIEWER` requires
   `VERDICT: PASS` before `DONE`; `python3 scripts/supervisor.py --dashboard`
   prints progress bars, ratchets, parked decisions, and fact counts.
+
+**Human intervention alerts (v1.2.1):**
+- **Cross-platform notifications:** `notify_human.py` fires desktop alerts when waves require human intervention
+  - **macOS:** Uses `osascript` for native notifications + `afplay` for audio (sounds: Sosumi/urgent, Hero/done, Glass/info)
+  - **Linux:** Uses `notify-send` for desktop alerts + terminal bell for audio
+  - **Rate-limited:** One alert per type per 15 minutes to prevent alert fatigue
+  - **Headless-safe:** Silent no-op in CI (`GITHUB_ACTIONS`, `CI` env vars) or when `DISPLAY` not set
+  - **Usage:** `notify_human(title, message, level="urgent", rate_limit_key="auth_fail")`
 
 **Handoff rule:**
 Every wave must write a handoff file (`HANDOFF_<WAVE_ID>.md`) that the next
