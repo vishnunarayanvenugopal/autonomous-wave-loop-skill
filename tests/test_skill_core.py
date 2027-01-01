@@ -739,5 +739,91 @@ class TestBackoff(unittest.TestCase):
             self.assertGreater(d, 0)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 9. v1.1.0 operational hardening safeguards
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestOperationalHardening(unittest.TestCase):
+
+    def test_find_active_wave_jsonl_scans_40_lines_and_prefixed_ids(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            td = Path(tmpd)
+            jf = td / "session_prefixed.jsonl"
+            prefix = ['{"type":"queue-operation","op":"enqueue"}\n'] * 15
+            header = '{"message":{"content":[{"type":"text","text":"# WAVE P2_W2b: Test Wave"}]}}\n'
+            jf.write_text("".join(prefix) + header, encoding="utf-8")
+            with patch.object(ok, "TRANSCRIPT_DIR", td):
+                found, wid = ok.find_active_wave_jsonl()
+            self.assertEqual(found, jf)
+            self.assertEqual(wid, "P2_W2b")
+
+    def test_stale_transcript_fence_blocks_old_mtime_and_wrong_wave(self):
+        now_ts = 1_700_000_000.0
+        # Old transcript from a finished wave (mtime 1h ago, worker started 10s ago)
+        self.assertTrue(ok.is_stale_transcript_for_worker(now_ts - 3600, 10.0, "W1", "W1", now_ts=now_ts))
+        # Transcript from a different wave even if freshly touched
+        self.assertTrue(ok.is_stale_transcript_for_worker(now_ts - 5, 60.0, "W1", "W2", now_ts=now_ts))
+        # Fresh transcript matching active wave passes fence
+        self.assertFalse(ok.is_stale_transcript_for_worker(now_ts - 2, 60.0, "W2", "W2", now_ts=now_ts))
+
+    def test_upsert_waves_preserves_terminal_and_superseded_states(self):
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            db_path = Path(tmp.name)
+        try:
+            sm = sv.WaveStateMachine(db_path)
+            sm.add_wave("W1", "Done", "orig1", 1)
+            sm.add_wave("W2", "Sup", "orig2", 2)
+            sm.add_wave("W3", "Pending", "orig3", 3)
+            sm.add_wave("W4", "Running", "orig4", 4)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("UPDATE waves SET status='DONE' WHERE wave_id='W1'")
+            conn.execute("UPDATE waves SET status='SUPERSEDED' WHERE wave_id='W2'")
+            conn.execute("UPDATE waves SET status='RUNNING' WHERE wave_id='W4'")
+            conn.commit()
+            conn.close()
+
+            sm.upsert_waves([
+                ("W1", "New1", "p1", 1),
+                ("W2", "New2", "p2", 2),
+                ("W3", "New3", "p3", 3),
+                ("W4", "New4", "p4", 4),
+                ("W5", "New5", "p5", 5),
+            ])
+            recovered = sm.recover_orphaned_running()
+            self.assertEqual(recovered, 1)
+
+            conn = sqlite3.connect(str(db_path))
+            rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT wave_id, status, title FROM waves").fetchall()}
+            conn.close()
+            self.assertEqual(rows["W1"], ("DONE", "Done"))
+            self.assertEqual(rows["W2"], ("SUPERSEDED", "Sup"))
+            self.assertEqual(rows["W3"], ("PENDING", "New3"))
+            self.assertEqual(rows["W4"], ("RETRY", "Running"))
+            self.assertEqual(rows["W5"], ("PENDING", "New5"))
+        finally:
+            db_path.unlink(missing_ok=True)
+
+    def test_count_artifacts_recursive_handles_nested_dirs(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            base = Path(tmpd)
+            empty_dir = base / "empty"
+            empty_dir.mkdir()
+            self.assertEqual(sv.count_artifacts_recursive(empty_dir), 0)
+
+            nested = base / "mutants"
+            for sub in ("lane_a", "lane_b", "lane_c"):
+                d = nested / sub
+                d.mkdir(parents=True)
+                for i in range(4):
+                    (d / f"item_{i}.patch").write_text("diff", encoding="utf-8")
+            (nested / ".DS_Store").write_text("ignored", encoding="utf-8")
+            self.assertEqual(sv.count_artifacts_recursive(nested), 12)
+
+    def test_pre_timeout_checkpoint_triggers_once_at_85_percent(self):
+        self.assertFalse(ok.should_trigger_pre_timeout_checkpoint(2000.0, 2700.0, 0.85, False))
+        self.assertTrue(ok.should_trigger_pre_timeout_checkpoint(2295.0, 2700.0, 0.85, False))
+        self.assertFalse(ok.should_trigger_pre_timeout_checkpoint(2500.0, 2700.0, 0.85, True))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

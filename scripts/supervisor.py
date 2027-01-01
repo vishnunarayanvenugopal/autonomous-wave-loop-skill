@@ -169,6 +169,47 @@ class WaveStateMachine:
         for wave_id, title, prompt, wave_order in waves:
             self.add_wave(wave_id, title, prompt, wave_order)
 
+    def upsert_waves(self, waves: list[tuple[str, str, str, int]]) -> None:
+        """Refresh PENDING/RETRY wave definitions while preserving terminal/active states.
+
+        Strictly never resets DONE, FAILED, SUPERSEDED, or RUNNING waves on restart.
+        """
+        protected = ("DONE", "FAILED", "SUPERSEDED", "RUNNING")
+        now_iso = dt.datetime.now().astimezone().isoformat()
+        conn = self._connect()
+        for wave_id, title, prompt, wave_order in waves:
+            row = conn.execute(
+                "SELECT status FROM waves WHERE wave_id=?", (wave_id,)
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """INSERT INTO waves(wave_id,title,prompt,status,wave_order,attempts,updated_at)
+                       VALUES (?,?,?,'PENDING',?,0,?)""",
+                    (wave_id, title, prompt, wave_order, now_iso),
+                )
+            elif row[0] not in protected:
+                conn.execute(
+                    """UPDATE waves
+                       SET title=?, prompt=?, wave_order=?, updated_at=?
+                       WHERE wave_id=?""",
+                    (title, prompt, wave_order, now_iso, wave_id),
+                )
+        conn.commit()
+        conn.close()
+
+    def recover_orphaned_running(self) -> int:
+        """Move any orphaned RUNNING rows left by a hard crash back to RETRY on startup."""
+        conn = self._connect()
+        cur = conn.execute(
+            """UPDATE waves
+               SET status='RETRY', last_note='Recovered orphaned RUNNING row after restart', updated_at=?
+               WHERE status='RUNNING'""",
+            (dt.datetime.now().astimezone().isoformat(),),
+        )
+        conn.commit()
+        conn.close()
+        return cur.rowcount
+
     def get_next_pending(self) -> Optional[dict]:
         conn = self._connect()
         row = conn.execute(
@@ -283,6 +324,16 @@ class WaveStateMachine:
 
 # ─── Non-LLM contract verification ─────────────────────────────────────────
 
+def count_artifacts_recursive(dir_path: Path) -> int:
+    """Count real non-hidden files recursively so nested subdirs never undercount."""
+    if not dir_path.is_dir():
+        return 0
+    return sum(
+        1 for entry in dir_path.rglob("*")
+        if entry.is_file() and not entry.name.startswith(".")
+    )
+
+
 def verify_wave_contract(wave_id: str, work_dir: Path) -> tuple[bool, str]:
     """Override this function in your project to add per-wave acceptance checks.
 
@@ -322,6 +373,7 @@ def run_worker(
 
         cmd = list(provider["cmd"]) + [full_prompt]
         env = os.environ.copy()
+        env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
 
         with log_file.open("w", encoding="utf-8") as fh:
             proc = subprocess.Popen(
@@ -367,7 +419,10 @@ def main() -> int:
     sm = WaveStateMachine(DB_PATH)
 
     if WAVES:
-        sm.seed_waves(WAVES)
+        sm.upsert_waves(WAVES)
+    recovered = sm.recover_orphaned_running()
+    if recovered:
+        log(f"Recovered {recovered} orphaned RUNNING wave(s) → RETRY")
 
     if args.init_only:
         log("Waves seeded. Exiting (--init-only).")
@@ -410,6 +465,9 @@ def main() -> int:
         full_prompt = (
             f"# WAVE {wave_id}: {wave['title']}\n"
             f"{retry_hint}\n"
+            f"## EXECUTION DISCIPLINE\n"
+            f"- Chunk any batch loop into <= 8-10 items (<= 300s per shell command) and persist JSON checkpoints after every chunk.\n"
+            f"- Run a 1-item smoke check within the first 10 minutes before scaling to a full batch.\n\n"
             f"## TASK\n{wave['prompt']}\n\n"
             f"Write HANDOFF_{wave_id}.md when complete.\n"
         )

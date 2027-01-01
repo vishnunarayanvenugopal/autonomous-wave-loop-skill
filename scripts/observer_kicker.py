@@ -68,7 +68,16 @@ OPT_INTERVAL_SEC = 1800    # 30 min
 OPT_TIMEOUT_SEC = 480      # 8 min max per optimizer run
 STUCK_CHILD_IDLE_SEC = 240       # kill hung curl/network child
 STUCK_WORKER_IDLE_SEC = 420      # kick frozen worker
+MIN_WORKER_GRACE_SEC = 180       # never kick a freshly launched worker in its first 3m
+PRE_TIMEOUT_CHECKPOINT_RATIO = 0.85  # force checkpoint at 85% of WAVE_TIMEOUT_SEC
+WAVE_TIMEOUT_SEC = 2700          # default slice duration (keep in sync with supervisor.py)
+JSONL_HEADER_SCAN_LINES = 40     # CLI runtimes may emit metadata lines before # WAVE header
+WAVE_ID_REGEX = re.compile(r"#\s*WAVE\s+([A-Za-z0-9_.-]+)\s*:")
 LONG_WAVE_CHECKIN_SEC = 2100     # 35 min — always check in if wave runs this long
+
+# Optional callable returning deterministic pre-flight health facts markdown
+# so the 30-min Optimizer never hallucinates broken auth or destructive fixes.
+PREFLIGHT_CHECK_FN = None
 
 BUCKETS = [
     "External CI & Release Wait",
@@ -160,8 +169,8 @@ def generate_time_breakdown() -> str:
     for f in sorted(TRANSCRIPT_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime):
         try:
             with f.open("r", encoding="utf-8", errors="replace") as fh:
-                head = "".join(fh.readline() for _ in range(6))
-            m = re.search(r"#\s*WAVE\s+(\w+)\s*:", head)
+                head = "".join(fh.readline() for _ in range(JSONL_HEADER_SCAN_LINES))
+            m = WAVE_ID_REGEX.search(head)
             if m:
                 wave_files.append((m.group(1), f.name[:8], f))
         except Exception:
@@ -407,20 +416,57 @@ def find_supervisor_and_worker() -> tuple[Optional[int], Optional[int], str]:
 
 
 def find_active_wave_jsonl() -> tuple[Optional[Path], str]:
-    """Return (jsonl_path, wave_id) for the most-recently-modified JSONL transcript."""
+    """Return (jsonl_path, wave_id) for the most-recently-modified matching JSONL transcript."""
     if TRANSCRIPT_DIR is None or not TRANSCRIPT_DIR.is_dir():
         return None, ""
-    files = sorted(TRANSCRIPT_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]
+    files = sorted(TRANSCRIPT_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:15]
     for f in files:
         try:
             with f.open("r", encoding="utf-8", errors="replace") as fh:
-                head = "".join(fh.readline() for _ in range(6))
-            m = re.search(r"#\s*WAVE\s+(\w+)\s*:", head)
+                head = "".join(fh.readline() for _ in range(JSONL_HEADER_SCAN_LINES))
+            m = WAVE_ID_REGEX.search(head)
             if m:
                 return f, m.group(1)
         except Exception:
             continue
     return None, ""
+
+
+def is_stale_transcript_for_worker(
+    jsonl_mtime: float,
+    worker_elapsed_sec: float,
+    jsonl_wave_id: str,
+    expected_wave_id: str,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Return True if a JSONL transcript belongs to an older wave/attempt than the live worker.
+
+    Prevents false SIGTERM (rc=143) kicks right after a new wave starts before its
+    first JSONL event flushes to disk.
+    """
+    now_val = time.time() if now_ts is None else now_ts
+    worker_start_epoch = now_val - max(0.0, worker_elapsed_sec)
+    if jsonl_mtime < (worker_start_epoch - 10.0):
+        return True
+    if (
+        expected_wave_id not in ("", "UNKNOWN", "ALL_DONE")
+        and jsonl_wave_id
+        and jsonl_wave_id != expected_wave_id
+    ):
+        return True
+    return False
+
+
+def should_trigger_pre_timeout_checkpoint(
+    elapsed_sec: float,
+    wave_timeout_sec: float = WAVE_TIMEOUT_SEC,
+    ratio: float = PRE_TIMEOUT_CHECKPOINT_RATIO,
+    already_triggered: bool = False,
+) -> bool:
+    """Return True once per wave attempt when elapsed reaches ratio of timeout."""
+    if already_triggered or wave_timeout_sec <= 0:
+        return False
+    return elapsed_sec >= (wave_timeout_sec * ratio)
 
 
 def next_pending_wave_id() -> str:
@@ -589,24 +635,34 @@ def _rescue_healthy_timeouts_impl(max_rescues: int = 2) -> None:
 
 # ─── 30-min optimizer spawn ──────────────────────────────────────────────────
 
-def spawn_optimizer(run_num: int) -> subprocess.Popen:
+def spawn_optimizer(run_num: int, preflight_check_fn=None) -> subprocess.Popen:
     """Spawn a non-blocking read-only optimizer subprocess."""
     out_log = WORK_DIR / f"optimizer_{run_num}.log"
     ts_str = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    checker = preflight_check_fn if preflight_check_fn is not None else PREFLIGHT_CHECK_FN
+    preflight_section = ""
+    if callable(checker):
+        try:
+            preflight_section = f"\n## DETERMINISTIC PRE-FLIGHT TELEMETRY\n{checker()}\n"
+        except Exception as exc:
+            preflight_section = f"\n## DETERMINISTIC PRE-FLIGHT TELEMETRY\n- check error: {exc}\n"
 
     prompt = (
         f"# AUTONOMOUS LOOP 30-MINUTE OPTIMIZER (Run #{run_num} — {ts_str})\n\n"
         f"## HARD GUARDRAILS (NON-NEGOTIABLE)\n"
         f"1. ZERO git/PR/cluster mutations. Only write to {WORK_DIR}/ and "
-        f"append non-weakening hints to PENDING rows in {DB_PATH}.\n"
+        f"append non-weakening hints to status IN ('PENDING','RETRY') rows in {DB_PATH}.\n"
         f"2. NEVER weaken or remove gate checks, quality thresholds, or locked files.\n"
-        f"3. Complete in <= 5 minutes.\n\n"
+        f"3. Never recommend destructive auth/config overwrites — trust pre-flight telemetry.\n"
+        f"4. Complete in <= 5 minutes.\n"
+        f"{preflight_section}\n"
         f"## MISSION\n"
         f"1. Read {TIME_FILE}, {STATUS_FILE}, {FAST_CACHE_FILE} (if they exist).\n"
         f"2. Read wave statuses from {DB_PATH}.\n"
         f"3. Diagnose the top time sinks by bucket (exact durations/%).\n"
         f"4. Enrich {FAST_CACHE_FILE} with verified recipes/paths/gotchas.\n"
-        f"5. Append non-weakening speedup hints to PENDING waves in {DB_PATH}.\n"
+        f"5. Append non-weakening speedup hints to PENDING/RETRY waves in {DB_PATH} "
+        f"(include chunked <=300s batching + 1-item smoke run within first 10m + incremental checkpoints).\n"
         f"6. Append a <=25-line section '## Run #{run_num} — {ts_str}' to {OPT_LOG_FILE} "
         f"covering: top time sinks, optimizations applied, updated ETA, risks.\n"
     )
@@ -684,6 +740,7 @@ def main() -> int:
     opt_run_num = 0
     opt_proc: Optional[subprocess.Popen] = None
     last_wave = ""
+    pre_timeout_ckpt_key = ""
 
     while True:
         _rescue_healthy_timeouts_impl(max_rescues=2)
@@ -721,24 +778,15 @@ def main() -> int:
             time.sleep(POLL_INTERVAL_SEC)
             continue
 
+        expected_wave = next_pending_wave_id()
         jsonl_path, wave_id = find_active_wave_jsonl()
         if not wave_id:
-            wave_id = next_pending_wave_id()
+            wave_id = expected_wave
 
         if worker_pid is None:
             log(f"Supervisor PID={sup_pid} idle between waves (next={wave_id})")
             time.sleep(POLL_INTERVAL_SEC)
             continue
-
-        # Get transcript idle time
-        tail_text, idle_sec = "", 0.0
-        if jsonl_path and jsonl_path.exists():
-            tail_text, idle_sec = summarize_jsonl_tail(jsonl_path)
-
-        # Kill hung network children
-        killed = kill_hung_subcommands(worker_pid, idle_sec)
-        for kc in killed:
-            log(f"[{wave_id}] AUTO-UNBLOCKED hung child: {kc}")
 
         # Compute worker elapsed time
         try:
@@ -746,30 +794,67 @@ def main() -> int:
                 ["ps", "-p", str(worker_pid), "-o", "etime="],
                 capture_output=True, text=True, timeout=5, check=False,
             ).stdout.strip()
-            elapsed_min = _parse_etime(ps_out) / 60.0 if ps_out else 0.0
+            elapsed_sec = _parse_etime(ps_out) if ps_out else 0.0
+            elapsed_min = elapsed_sec / 60.0
         except Exception:
+            elapsed_sec = 0.0
             elapsed_min = 0.0
 
-        # 8-min LLM observer check-in
+        # Get transcript idle time with stale-transcript fence (prevents false rc=143 kicks)
+        tail_text, idle_sec = "", 0.0
+        transcript_stale = False
+        if jsonl_path and jsonl_path.exists():
+            jmtime = jsonl_path.stat().st_mtime
+            if is_stale_transcript_for_worker(jmtime, elapsed_sec, wave_id, expected_wave):
+                transcript_stale = True
+                wave_id = expected_wave
+                log(
+                    f"[{wave_id}] Stale JSONL ignored for worker PID={worker_pid} "
+                    f"(elapsed={elapsed_sec:.0f}s) — treating as initializing"
+                )
+            else:
+                tail_text, idle_sec = summarize_jsonl_tail(jsonl_path)
+
+        # Kill hung network children (skip on stale transcript or initial grace window)
+        if not transcript_stale and elapsed_sec >= MIN_WORKER_GRACE_SEC:
+            killed = kill_hung_subcommands(worker_pid, idle_sec)
+            for kc in killed:
+                log(f"[{wave_id}] AUTO-UNBLOCKED hung child: {kc}")
+
+        attempt_key = f"{wave_id}:{worker_pid}"
+        need_pre_timeout = should_trigger_pre_timeout_checkpoint(
+            elapsed_sec, WAVE_TIMEOUT_SEC, PRE_TIMEOUT_CHECKPOINT_RATIO,
+            already_triggered=(pre_timeout_ckpt_key == attempt_key),
+        )
+
+        # 8-min LLM observer check-in (plus 85%-elapsed pre-timeout checkpoint)
         need_checkin = (
-            last_checkin == 0.0
-            or wave_id != last_wave
-            or (now_m - last_checkin) >= OBSERVER_CHECKIN_SEC
-            or idle_sec >= STUCK_CHILD_IDLE_SEC
-            or elapsed_min >= (LONG_WAVE_CHECKIN_SEC / 60.0)
+            not transcript_stale
+            and (
+                last_checkin == 0.0
+                or wave_id != last_wave
+                or (now_m - last_checkin) >= OBSERVER_CHECKIN_SEC
+                or idle_sec >= STUCK_CHILD_IDLE_SEC
+                or elapsed_min >= (LONG_WAVE_CHECKIN_SEC / 60.0)
+                or need_pre_timeout
+            )
         )
         if need_checkin and tail_text:
             verdict, engine = run_observer_agent(wave_id, worker_pid, elapsed_min, idle_sec, tail_text)
             last_checkin = now_m
             last_wave = wave_id
-            log(f"[{wave_id}] OBSERVER({engine}) verdict={verdict} pid={worker_pid} elapsed={elapsed_min:.1f}m idle={idle_sec:.0f}s")
-            if verdict == "SPIN_LOOP":
+            if need_pre_timeout:
+                pre_timeout_ckpt_key = attempt_key
+                log(f"[{wave_id}] PRE-TIMEOUT CHECKPOINT at {elapsed_min:.1f}m (verdict={verdict})")
+            else:
+                log(f"[{wave_id}] OBSERVER({engine}) verdict={verdict} pid={worker_pid} elapsed={elapsed_min:.1f}m idle={idle_sec:.0f}s")
+            if verdict == "SPIN_LOOP" and elapsed_sec >= MIN_WORKER_GRACE_SEC:
                 kick_worker(worker_pid, f"{wave_id} OBSERVER detected SPIN_LOOP")
                 time.sleep(10)
                 continue
 
-        # Hard freeze kick
-        if jsonl_path and idle_sec >= STUCK_WORKER_IDLE_SEC:
+        # Hard freeze kick (only past grace window and matched non-stale transcript)
+        if not transcript_stale and elapsed_sec >= MIN_WORKER_GRACE_SEC and jsonl_path and idle_sec >= STUCK_WORKER_IDLE_SEC:
             children = get_descendant_pids(worker_pid)
             legit_busy = any(is_legit_long_cmd(c) for _, c, _ in children)
             if not legit_busy:

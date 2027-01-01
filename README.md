@@ -144,6 +144,21 @@ to pending waves to reduce that bucket in future waves.
   (network waits: `curl`, `port-forward`) are killed. Build/test/CI/git
   commands (`go test`, `pytest`, `docker build`, `gh run watch`) are **never**
   killed.
+- **Stale-transcript `rc=143` fence**: Observer scans the first 40 JSONL lines
+  with a general `# WAVE (<id>):` pattern, ignores transcripts older than the
+  active worker's birth time or belonging to an earlier wave, and enforces a
+  180 s startup grace window before any kick is permitted.
+- **Pre-timeout checkpointing**: Forces an observer checkpoint at 85% of
+  `WAVE_TIMEOUT_SEC` (before a `rc=124` slice timeout) so the continuation
+  slice resumes cleanly without repeating finished work.
+- **Restart-safe wave upsert & orphan recovery**: `upsert_waves()` never resets
+  `DONE`, `FAILED`, `SUPERSEDED`, or `RUNNING` rows; `recover_orphaned_running()`
+  re-queues crashed `RUNNING` rows to `RETRY`.
+- **Recursive artifact gates**: `count_artifacts_recursive()` counts files
+  across nested subdirectories so categorized outputs never trip flat-count gates.
+- **Deterministic optimizer pre-flight**: Injects live host/auth/network facts
+  into the 30-min optimizer and applies chunked `<= 300s` speedup hints to both
+  `PENDING` and `RETRY` waves.
 - **SIGHUP immunity**: Supervisor and observer set `signal.SIG_IGN` for SIGHUP
   and spawn worker subprocesses with `start_new_session=True` to survive PTY
   teardown.

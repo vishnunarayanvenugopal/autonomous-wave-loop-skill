@@ -123,13 +123,30 @@ been completed and what to do next so you never repeat already-done work.
 - NEVER fabricate evidence files — every artifact must be real output.
 - NEVER mark a wave complete by removing acceptance criteria; meet them.
 
-**Efficiency rules (from the optimizer):**
+- **Efficiency rules (from the optimizer):**
 - Read checkpoints before any exploration — skip re-deriving known facts.
 - Batch related changes into one commit/PR per wave; avoid micro-PR loops.
+- Chunk long loops (tests, builds, API scans) into `<= 8–10` items (`<= 300s`
+  per shell command), run a 1-item smoke test within the first 10 minutes, and
+  persist structured JSON progress after every chunk.
 - Persist a checkpoint (`OBSERVER_CHECKPOINT_<WAVE_ID>.md`) before any
   long-running operation (CI wait, deploy, benchmark) so a kicked/timed-out
   wave can resume without restarting from scratch.
 - Use bounded polling loops with explicit timeouts; never busy-wait forever.
+
+**Hardening safeguards (v1.1.0):**
+- **Stale-transcript kick fence:** Scans the first 40 JSONL header lines with
+  a general wave-ID regex, ignores transcripts older than the active worker's
+  birth time or belonging to another wave, and enforces a 180 s launch grace
+  window to eliminate false `rc=143` kicks.
+- **Pre-timeout checkpointing:** Triggers an automatic observer checkpoint at
+  85% of the wave timeout so progress near the slice boundary is captured.
+- **Terminal state preservation:** `upsert_waves()` refreshes `PENDING`/`RETRY`
+  prompts without resetting `DONE`, `FAILED`, `SUPERSEDED`, or `RUNNING` rows.
+- **Recursive artifact verification:** `count_artifacts_recursive()` counts
+  nested files via `rglob("*")` rather than flat `iterdir()`.
+- **Deterministic optimizer pre-flight:** Injects live health facts into the
+  30-min optimizer and allows non-weakening hints on `PENDING` and `RETRY` rows.
 
 **Handoff rule:**
 Every wave must write a handoff file (`HANDOFF_<WAVE_ID>.md`) that the next

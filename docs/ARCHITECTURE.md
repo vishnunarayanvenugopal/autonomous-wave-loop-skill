@@ -62,8 +62,12 @@ BLOCKED      — wave cannot run due to unresolved dependency
 | `PAUSED_GATE` | Awaiting human approval before proceeding |
 | `FAILED_GATE` | Human gate explicitly rejected; cannot auto-retry |
 | `BLOCKED` | Dependency unresolved; skipped for now |
+| `SUPERSEDED` | Replaced by a newer wave; never reset by `upsert_waves()` |
 
 The supervisor always selects `WHERE status IN ('PENDING', 'RETRY') ORDER BY wave_order ASC`.
+On startup, `upsert_waves()` refreshes only `PENDING`/`RETRY` prompts while preserving
+`DONE`, `FAILED`, `SUPERSEDED`, and `RUNNING`, and `recover_orphaned_running()` moves any
+crashed `RUNNING` row back to `RETRY`.
 
 ---
 
@@ -200,9 +204,20 @@ Every 90 seconds:
      `docker build`, `gh run watch`, `gh pr checks`, `make `, `git `
 
 4. **Freeze kicker** (`≥ 420 s idle`, no legitimate long command active`) —
-   write `OBSERVER_CHECKPOINT_<WAVE_ID>.md` with current progress, then kill
-   the worker. The supervisor will restart it; the next invocation reads the
-   checkpoint and skips completed work.
+   only permitted after the **180 s launch grace window** AND after passing the
+   **stale-transcript fence** (`is_stale_transcript_for_worker()` checks both
+   `jsonl_mtime >= worker_start_epoch - 10s` and `jsonl_wave_id == expected_wave_id`,
+   scanning the first **40** header lines so CLI metadata lines never hide the
+   `# WAVE <id>:` marker). Writes `OBSERVER_CHECKPOINT_<WAVE_ID>.md` before
+   terminating so the retry skips completed work.
+
+5. **Pre-timeout checkpoint** (`≥ 85%` of `WAVE_TIMEOUT_SEC`) — forces a fresh
+   observer checkpoint once per wave attempt prior to an `rc=124` slice timeout.
+
+6. **Chunked execution & recursive artifact gates** — workers chunk large batch
+   loops into `<= 8–10` items (`<= 300 s` per shell command) with incremental
+   JSON persistence, and `count_artifacts_recursive()` uses `rglob("*")` so
+   categorized subdirectories are counted accurately.
 
 ### 8-minute lightweight LLM check-in
 
