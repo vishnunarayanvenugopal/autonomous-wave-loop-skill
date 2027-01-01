@@ -1,6 +1,6 @@
 # Autonomous Wave Loop — Overnight Autonomous Coding Agent Supervisor
 
-[![Tests: 157 passing](https://img.shields.io/badge/tests-157%20passing-brightgreen)](#)
+[![Tests: 219 passing](https://img.shields.io/badge/tests-219%20passing-brightgreen)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](#license)
 [![Python 3.9+ stdlib-only](https://img.shields.io/badge/python-3.9%2B%20stdlib--only-informational)](#)
 [![State: SQLite WAL](https://img.shields.io/badge/state-SQLite%20WAL-orange)](#)
@@ -102,6 +102,9 @@ flowchart TD
 | Notifications | `scripts/notify_human.py` | Cross-platform desktop alerts (macOS/Linux), rate-limited, headless-safe |
 | Self-Heal Script | `scripts/ensure_daemons.sh` | Idempotent daemon restart under sleep inhibition |
 | PreInvocation Hook | `scripts/preinvocation_hook.py` | Injects live progress into every session |
+| Process Guard | `scripts/process_guard.py` | CPU/load concurrency guard, exponential 429 backoff |
+| Trajectory Telemetry | `scripts/trajectory.py` | SQLite trajectory events, JSONL export, CLI summary |
+| HTML Execution Tree | `scripts/trajectory_html.py` | Self-contained interactive HTML report with timeline |
 | launchd template | `templates/launchd.plist.template` | macOS 300 s self-heal timer |
 | systemd template | `templates/systemd.service.template` | Linux 300 s self-heal timer |
 
@@ -267,6 +270,31 @@ tail -f ~/.autonomous-loop/logs/observer.log
 
 ---
 
+## 4-Pillar Agentic Verification Architecture (v1.3.0)
+
+| Pillar | Class | What It Does |
+|:---|:---|:---|
+| **Tier 1-2-3 Gate** | `ThreeTierGate` | Tier 1 (lint/compile), Tier 2 (real execution — not size-only), Tier 3 (negative/mutation anti-fake-green) |
+| **Expectation Contract** | `ExpectationContract` | SQLite-backed acceptance criteria binding + optional Critic check before DONE |
+| **pass^k Consistency** | `ConsistencyScorecard` | Run same check k times; all must pass. Per-wave trajectory events in SQLite |
+| **Golden-PR Harness** | `GoldenPRHarness` | SHA-256 artifact comparison for snapshot-based regression detection |
+
+### Hatchet-Inspired Operational Practices
+
+- **ConcurrencyGuard**: Limits concurrent workers with CPU/load-average spawn gating
+- **exponential_429_backoff**: `min(base * 2^attempt, max) + jitter` for rate-limited endpoints
+
+### Structured Trajectory Telemetry
+
+```bash
+python3 scripts/trajectory.py --summary                    # All waves
+python3 scripts/trajectory.py --summary --wave W1          # Single wave
+python3 scripts/trajectory.py --export out.jsonl --wave W1  # Export JSONL
+python3 scripts/trajectory_html.py --db queue.db --trajectory-html out.html  # Interactive HTML tree
+```
+
+---
+
 ## FAQ
 
 **Q: How is this different from just running `claude code` in a shell loop?**
@@ -308,7 +336,7 @@ unit. Templates for both are in `templates/`.
 
 ```bash
 python3 -m unittest discover -s tests -q
-# Runs 106 tests; expected output: OK
+# Runs 219 tests; expected output: OK
 ```
 
 No external dependencies. All tests use stdlib only.

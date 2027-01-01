@@ -1,6 +1,6 @@
 ---
 name: autonomous-wave-loop
-version: v1.2.0
+version: v1.3.0
 description: >
   Orchestrates multi-hour, overnight, or iterative autonomous coding agent
   loops using a durable SQLite wave state machine with observer/kicker daemons,
@@ -20,6 +20,14 @@ description: >
   - Shared fast context caches to eliminate repetitive LLM codebase exploration
   - SHA-256 tamper-locked verification gates for anti-shortcut enforcement
   - Adversarial critic passes to verify gate integrity after a run completes
+  - 3-Tier execution-first gate contract (lint, real execution, anti-fake-green)
+  - Expectation-to-gate contract binding acceptance criteria to gate tiers
+  - pass^k consistency checks and trajectory/cost scorecard telemetry
+  - Golden-PR regression harness with SHA-256 artifact comparison
+  - CPU/load concurrency guard (Hatchet-inspired max_concurrent + spawn pause)
+  - Exponential 429 backoff with jitter for rate-limited endpoints
+  - Structured trajectory telemetry with SQLite + JSONL export
+  - Interactive HTML execution tree and timeline graph visualization
   - Spin-loop detection or stuck-process kicking in an agent pipeline
   - Decision parking lot for non-blocking 3 AM autonomous decisions
   - Metric ratchet for non-regression enforcement across agent waves
@@ -59,6 +67,14 @@ description: >
 | Zero-LLM spin-loop breaker | `detect_deterministic_spin_loop()` | 4× identical tool calls → kick at $0 LLM cost |
 | Cross-platform human alerts | `scripts/notify_human.py` | macOS (osascript+afplay) · Linux (notify-send+bell) · rate-limited · headless-safe |
 | PreInvocation context injection | `scripts/preinvocation_hook.py` | SessionStart / PreInvocation(invocationNum==0) |
+| 3-Tier execution-first gate | `ThreeTierGate` in `scripts/supervisor.py` | Tier 1 lint, Tier 2 real exec, Tier 3 anti-fake-green |
+| Expectation-to-gate contract | `ExpectationContract` in `scripts/supervisor.py` | SQLite-backed criteria + Critic check before DONE |
+| pass^k consistency | `ConsistencyScorecard` in `scripts/supervisor.py` | Run check k times; all must pass |
+| Golden-PR regression harness | `GoldenPRHarness` in `scripts/supervisor.py` | SHA-256 artifact snapshot regression detection |
+| Concurrency guard | `ConcurrencyGuard` in `scripts/process_guard.py` | max_concurrent + CPU/load spawn gating |
+| Exponential 429 backoff | `exponential_429_backoff()` in `scripts/process_guard.py` | `min(base*2^attempt, max) + jitter` |
+| Trajectory telemetry | `TrajectoryTelemetry` in `scripts/trajectory.py` | SQLite events + JSONL export + CLI summary |
+| HTML execution tree | `scripts/trajectory_html.py` | Self-contained interactive dark-theme HTML report |
 
 ### CLI reference (`python3 scripts/supervisor.py`)
 
@@ -71,6 +87,25 @@ description: >
 | `--recall [TOPIC]` | Recall stored facts; omit `TOPIC` to list all |
 | `--wave WAVE_ID` | Tag a `--remember` fact with a specific wave ID |
 | `--park-decision WAVE_ID QUESTION DEFAULT_TAKEN` | Park a non-blocking decision for async review |
+
+### CLI reference (`python3 scripts/trajectory.py`)
+
+| Flag | Description |
+|:---|:---|
+| `--summary` | Print trajectory summary table |
+| `--wave WAVE_ID` | Filter to a specific wave |
+| `--export PATH` | Export trajectory events as JSONL |
+| `--ingest PATH` | Ingest a JSONL transcript file |
+| `--db PATH` | SQLite database path (default: `~/.autonomous-loop/queue.db`) |
+
+### CLI reference (`python3 scripts/trajectory_html.py`)
+
+| Flag | Description |
+|:---|:---|
+| `--db PATH` | Path to SQLite database (required) |
+| `--trajectory-html PATH` | Output path for self-contained HTML file (required) |
+| `--wave WAVE_ID` | Filter to a specific wave |
+| `--title TEXT` | Custom title for the HTML report |
 
 ### Key file paths (runtime)
 

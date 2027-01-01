@@ -37,6 +37,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from process_guard import check_backpressure, kill_orphaned_browsers, cleanup_process_group
+
 # ─── SIGHUP immunity ────────────────────────────────────────────────────────
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
@@ -761,14 +763,19 @@ if after_sz <= before_sz and {OPTIMIZER_FALLBACK_CMD!r} is not None:
 def kick_worker(worker_pid: int, reason: str) -> None:
     log(f"KICKING worker PID={worker_pid}: {reason}")
     try:
-        os.kill(worker_pid, signal.SIGTERM)
-        time.sleep(3)
+        pgid = os.getpgid(worker_pid)
+        cleanup_process_group(pgid, signal.SIGTERM, escalate_after=3.0)
+    except OSError:
+        # Fallback: kill individual process if pgid lookup fails
         try:
-            os.kill(worker_pid, signal.SIGKILL)
+            os.kill(worker_pid, signal.SIGTERM)
+            time.sleep(3)
+            try:
+                os.kill(worker_pid, signal.SIGKILL)
+            except OSError:
+                pass
         except OSError:
             pass
-    except OSError:
-        pass
 
 
 # ─── Observer main loop ──────────────────────────────────────────────────────
@@ -810,6 +817,14 @@ def main() -> int:
 
         # Spawn 30-min optimizer (first run immediately on startup)
         if opt_proc is None and (last_opt == 0.0 or (now_m - last_opt) >= OPT_INTERVAL_SEC):
+            # Backpressure check before spawning optimizer
+            bp_ok, bp_reason = check_backpressure()
+            if not bp_ok:
+                kill_orphaned_browsers()
+                log(f"[OPT] BACKPRESSURE: {bp_reason} — deferring optimizer spawn 60s")
+                time.sleep(60)
+                continue
+
             opt_run_num += 1
             last_opt = now_m
             try:
@@ -821,7 +836,10 @@ def main() -> int:
         if sup_pid is None:
             log("WARN: supervisor not running while waves remain — calling ensure_daemons.sh")
             if ENSURE_SCRIPT.exists():
-                subprocess.run(["/bin/bash", str(ENSURE_SCRIPT)], timeout=15, check=False)
+                try:
+                    subprocess.run(["/bin/bash", str(ENSURE_SCRIPT)], timeout=15, check=False)
+                except Exception as exc:
+                    log(f"WARN: ensure_daemons.sh failed: {exc}")
             time.sleep(POLL_INTERVAL_SEC)
             continue
 

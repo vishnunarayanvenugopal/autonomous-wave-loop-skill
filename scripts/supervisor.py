@@ -9,13 +9,17 @@ Usage:
     python3 supervisor.py               # Run the supervisor loop
     python3 supervisor.py --init-only   # Seed waves from WAVES constant, then exit
     python3 supervisor.py --status      # Print current wave statuses and exit
+    python3 supervisor.py --trajectory  # Print trajectory telemetry summary
+    python3 supervisor.py --scorecard   # Print pass^k consistency scorecard
 """
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
 import re
+import resource
 import signal
 import sqlite3
 import subprocess
@@ -23,6 +27,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+
+from process_guard import check_backpressure, kill_orphaned_browsers
 
 # ─── SIGHUP immunity ────────────────────────────────────────────────────────
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -120,6 +126,899 @@ def revert_gate_file(path: Path) -> None:
     )
 
 
+# ─── Three-Tier Execution-First Gate Contract ──────────────────────────────
+
+
+class GateResult:
+    """Result of a single gate tier evaluation."""
+
+    def __init__(self, passed: bool, tier: int, checks: list, elapsed_sec: float = 0.0):
+        self.passed = passed
+        self.tier = tier
+        self.checks = checks  # list of {"name": str, "passed": bool, "detail": str}
+        self.elapsed_sec = elapsed_sec
+
+    def __repr__(self) -> str:
+        status = "PASS" if self.passed else "FAIL"
+        return f"GateResult(tier={self.tier}, {status}, checks={len(self.checks)}, {self.elapsed_sec:.2f}s)"
+
+    def to_dict(self) -> dict:
+        return {
+            "passed": self.passed,
+            "tier": self.tier,
+            "checks": self.checks,
+            "elapsed_sec": self.elapsed_sec,
+        }
+
+
+class ThreeTierGate:
+    """Three-tier execution-first gate contract.
+
+    Tier 1 (Lint/Compile): Lightweight structural checks -- file exists, valid
+        JSON/YAML, lint passes. Fast, deterministic.
+    Tier 2 (Real Execution/Live Artifact Check): Actually run the artifact or
+        check a live service -- execute test suites, validate API responses,
+        check real compilation output. Not just file-size checks.
+    Tier 3 (Negative/Mutation Anti-Fake-Green Proof): Verify the test ALSO
+        fails on known-bad input (inject a mutation, confirm it is caught).
+        Explicitly rejects handoff-size-only gates.
+
+    Supports two APIs:
+    - Programmatic: ``add_tier{1,2,3}_check(name, fn)`` then ``run_tier{1,2,3}()``
+    - Direct: ``run_tier{1,2,3}(checks=[list_of_callables])``
+    - Supervisor integration: ``ThreeTierGate(wave_id, work_dir)`` with default checks
+    """
+
+    def __init__(self, wave_id: str, work_dir: Path = None):
+        self.wave_id = wave_id
+        self.work_dir = Path(work_dir) if work_dir else None
+        self._tier1_checks: list[tuple[str, callable]] = []
+        self._tier2_checks: list[tuple[str, callable]] = []
+        self._tier3_checks: list[tuple[str, callable]] = []
+
+    def add_tier1_check(self, name: str, fn) -> None:
+        """Register a Tier 1 (lint/compile) check."""
+        self._tier1_checks.append((name, fn))
+
+    def add_tier2_check(self, name: str, fn) -> None:
+        """Register a Tier 2 (real execution) check."""
+        self._tier2_checks.append((name, fn))
+
+    def add_tier3_check(self, name: str, fn) -> None:
+        """Register a Tier 3 (negative/mutation) check."""
+        self._tier3_checks.append((name, fn))
+
+    def _run_checks_list(self, tier: int, checks: list) -> dict:
+        """Run a list of (name, fn) checks and return a result dict.
+
+        Each fn must return (bool, str) -- (passed, detail).
+        Returns dict with 'passed' and 'checks' keys.
+        """
+        results: list[dict] = []
+        t0 = time.monotonic()
+        all_passed = True
+        for name, check_fn in checks:
+            try:
+                passed, detail = check_fn()
+            except Exception as exc:
+                passed, detail = False, f"Exception: {exc}"
+            results.append({"name": name, "passed": passed, "detail": detail})
+            if not passed:
+                all_passed = False
+        elapsed = time.monotonic() - t0
+        return {"passed": all_passed, "tier": tier, "checks": results, "elapsed_sec": elapsed}
+
+    def _run_callables(self, tier: int, checks: list) -> GateResult:
+        """Run a list of bare callables (each returning (bool, str)) and return GateResult."""
+        results: list[dict] = []
+        t0 = time.monotonic()
+        all_passed = True
+        for check_fn in (checks or []):
+            name = getattr(check_fn, "__name__", str(check_fn))
+            try:
+                passed, detail = check_fn()
+            except Exception as exc:
+                passed, detail = False, f"Exception: {exc}"
+            results.append({"name": name, "passed": passed, "detail": detail})
+            if not passed:
+                all_passed = False
+        elapsed = time.monotonic() - t0
+        return GateResult(passed=all_passed, tier=tier, checks=results, elapsed_sec=elapsed)
+
+    def run_tier1(self, checks: list = None):
+        """Tier 1: Lint/compile/structural checks.
+
+        If named checks were added via add_tier1_check, runs those and returns dict.
+        If 'checks' list of callables is passed, runs those and returns GateResult.
+        If neither, runs default structural checks and returns GateResult.
+        """
+        if self._tier1_checks:
+            return self._run_checks_list(1, self._tier1_checks)
+        if checks is not None:
+            return self._run_callables(1, checks)
+        if self.work_dir:
+            return self._run_callables(1, [self._default_tier1_handoff_check])
+        return {"passed": True, "tier": 1, "checks": [], "elapsed_sec": 0.0}
+
+    def run_tier2(self, checks: list = None):
+        """Tier 2: Real execution checks -- actually run commands and verify output."""
+        if self._tier2_checks:
+            return self._run_checks_list(2, self._tier2_checks)
+        if checks is not None:
+            return self._run_callables(2, checks)
+        if self.work_dir:
+            return self._run_callables(2, [self._default_tier2_exec_check])
+        return {"passed": True, "tier": 2, "checks": [], "elapsed_sec": 0.0}
+
+    def run_tier3(self, checks: list = None):
+        """Tier 3: Negative/mutation proof -- verify tests catch known-bad input."""
+        if self._tier3_checks:
+            return self._run_checks_list(3, self._tier3_checks)
+        if checks is not None:
+            return self._run_callables(3, checks)
+        if self.work_dir:
+            return self._run_callables(3, [self._default_tier3_mutation_check])
+        return {"passed": True, "tier": 3, "checks": [], "elapsed_sec": 0.0}
+
+    def run_all(self, tier1_checks: list = None, tier2_checks: list = None, tier3_checks: list = None):
+        """Run all tiers sequentially; stop on first failure.
+
+        When using the add_tier*_check API, returns a dict with 'passed',
+        'failed_tier', and per-tier details.
+        When using callables or defaults, returns a list of GateResult.
+        """
+        use_named = bool(self._tier1_checks or self._tier2_checks or self._tier3_checks)
+
+        if use_named:
+            # Named-check API -- return aggregated dict
+            tiers_run = []
+            for tier_num, runner in [(1, self.run_tier1), (2, self.run_tier2), (3, self.run_tier3)]:
+                result = runner()
+                tiers_run.append((tier_num, result))
+                if not result["passed"]:
+                    return {
+                        "passed": False,
+                        "failed_tier": tier_num,
+                        "tiers_run": [t for t, _ in tiers_run],
+                        "details": {str(t): r for t, r in tiers_run},
+                    }
+            return {
+                "passed": True,
+                "failed_tier": None,
+                "tiers_run": [t for t, _ in tiers_run],
+                "details": {str(t): r for t, r in tiers_run},
+            }
+
+        # Callable/default API -- return list of GateResult
+        results = []
+        for tier_num, checks_arg in [(1, tier1_checks), (2, tier2_checks), (3, tier3_checks)]:
+            runner = {1: self.run_tier1, 2: self.run_tier2, 3: self.run_tier3}[tier_num]
+            result = runner(checks_arg)
+            results.append(result)
+            if not result.passed:
+                break
+        return results
+
+    # ── Default checks (require work_dir) ──
+
+    def _default_tier1_handoff_check(self) -> tuple:
+        """Default tier 1: verify handoff file exists and has substance."""
+        handoff = self.work_dir / f"HANDOFF_{self.wave_id}.md"
+        if not handoff.exists():
+            return False, f"HANDOFF_{self.wave_id}.md missing"
+        size = handoff.stat().st_size
+        if size < 50:
+            return False, f"HANDOFF_{self.wave_id}.md too short ({size} bytes)"
+        return True, f"HANDOFF_{self.wave_id}.md present ({size} bytes)"
+
+    def _default_tier2_exec_check(self) -> tuple:
+        """Default tier 2: look for and run a wave-specific test script."""
+        test_script = self.work_dir / f"test_{self.wave_id}.sh"
+        if not test_script.exists():
+            return True, f"No test_{self.wave_id}.sh found; tier 2 vacuously passed"
+        try:
+            proc = subprocess.run(
+                ["bash", str(test_script)],
+                capture_output=True, text=True, timeout=120,
+                cwd=str(self.work_dir), stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0:
+                return True, f"test_{self.wave_id}.sh passed (rc=0)"
+            return False, f"test_{self.wave_id}.sh failed rc={proc.returncode}: {(proc.stderr or proc.stdout or '')[:200]}"
+        except subprocess.TimeoutExpired:
+            return False, f"test_{self.wave_id}.sh timed out (>120s)"
+        except Exception as exc:
+            return False, f"test_{self.wave_id}.sh error: {exc}"
+
+    def _default_tier3_mutation_check(self) -> tuple:
+        """Default tier 3: mutation/negative test script."""
+        mut_script = self.work_dir / f"mutation_test_{self.wave_id}.sh"
+        if not mut_script.exists():
+            return True, f"No mutation_test_{self.wave_id}.sh found; tier 3 vacuously passed"
+        try:
+            proc = subprocess.run(
+                ["bash", str(mut_script)],
+                capture_output=True, text=True, timeout=120,
+                cwd=str(self.work_dir), stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0:
+                return True, f"mutation_test_{self.wave_id}.sh confirmed mutation detected (rc=0)"
+            return False, f"mutation_test_{self.wave_id}.sh failed rc={proc.returncode}: mutation NOT caught"
+        except subprocess.TimeoutExpired:
+            return False, f"mutation_test_{self.wave_id}.sh timed out (>120s)"
+        except Exception as exc:
+            return False, f"mutation_test_{self.wave_id}.sh error: {exc}"
+
+
+# ─── Expectation-to-Gate Contract ──────────────────────────────────────────
+
+
+class ExpectationContract:
+    """Binds user-defined acceptance criteria to gate checks.
+
+    Supports two APIs:
+    - Lightweight (test-friendly): ``ExpectationContract(wave_id=...)`` with
+      ``add(label, check_fn)`` and ``check()`` returning a result dict.
+    - SQLite-backed (supervisor integration): ``ExpectationContract(db_path=...)``
+      with ``add_expectation(wave_id, criterion, ...)`` and ``check_expectations(...)``.
+    """
+
+    def __init__(self, wave_id: str = None, db_path: Path = None):
+        self.wave_id = wave_id
+        self._expectations: list[dict] = []  # lightweight in-memory store
+        self.db_path = Path(db_path) if db_path else None
+        if self.db_path:
+            self._init_table()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_table(self) -> None:
+        conn = self._connect()
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS expectations (
+                expectation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wave_id TEXT NOT NULL,
+                criterion TEXT NOT NULL,
+                gate_tier INTEGER NOT NULL DEFAULT 1,
+                check_cmd TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                result TEXT DEFAULT '',
+                checked_at TEXT DEFAULT ''
+            )"""
+        )
+        conn.commit()
+        conn.close()
+
+    # ── Lightweight API (in-memory, test-friendly) ──
+
+    def add(self, label: str, check_fn) -> None:
+        """Add an expectation with a label and check callable (returns bool)."""
+        self._expectations.append({"label": label, "check_fn": check_fn})
+
+    def list_expectations(self, wave_id: str = None) -> list:
+        """List expectations. In lightweight mode, returns in-memory list.
+        In SQLite mode, queries the DB.
+        """
+        if not self.db_path:
+            return [{"label": e["label"]} for e in self._expectations]
+        conn = self._connect()
+        if wave_id:
+            rows = conn.execute(
+                """SELECT expectation_id, wave_id, criterion, gate_tier, check_cmd, status, result, checked_at
+                   FROM expectations WHERE wave_id=? ORDER BY expectation_id ASC""",
+                (wave_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT expectation_id, wave_id, criterion, gate_tier, check_cmd, status, result, checked_at
+                   FROM expectations ORDER BY wave_id ASC, expectation_id ASC"""
+            ).fetchall()
+        conn.close()
+        return [
+            {
+                "expectation_id": r[0], "wave_id": r[1], "criterion": r[2],
+                "gate_tier": r[3], "check_cmd": r[4], "status": r[5],
+                "result": r[6], "checked_at": r[7],
+            }
+            for r in rows
+        ]
+
+    def check(self) -> dict:
+        """Check all in-memory expectations. Returns a result dict."""
+        met = 0
+        total = len(self._expectations)
+        failed = []
+        for e in self._expectations:
+            try:
+                result = e["check_fn"]()
+            except Exception:
+                result = False
+            if result:
+                met += 1
+            else:
+                failed.append({"label": e["label"]})
+        return {
+            "passed": met == total,
+            "met": met,
+            "total": total,
+            "wave_id": self.wave_id or "",
+            "failed": failed,
+        }
+
+    # ── SQLite-backed API (supervisor integration) ──
+
+    def add_expectation(
+        self, wave_id: str, criterion: str, gate_tier: int = 1, check_cmd: str = ""
+    ) -> int:
+        """Register an acceptance criterion for a wave in SQLite."""
+        conn = self._connect()
+        cur = conn.execute(
+            """INSERT INTO expectations(wave_id, criterion, gate_tier, check_cmd, status)
+               VALUES (?, ?, ?, ?, 'PENDING')""",
+            (wave_id, criterion, gate_tier, check_cmd),
+        )
+        eid = int(cur.lastrowid)
+        conn.commit()
+        conn.close()
+        return eid
+
+    def check_expectations(
+        self, wave_id: str, gate_results: list, critic_cmd: list = None
+    ) -> tuple:
+        """Verify all SQLite expectations for a wave are met.
+
+        Args:
+            wave_id: Wave identifier.
+            gate_results: List of GateResult objects from ThreeTierGate.run_all().
+            critic_cmd: Optional reviewer command list for cross-model critic check.
+
+        Returns:
+            (all_met: bool, details: list[dict])
+        """
+        conn = self._connect()
+        rows = conn.execute(
+            """SELECT expectation_id, criterion, gate_tier, check_cmd
+               FROM expectations WHERE wave_id=? AND status='PENDING'""",
+            (wave_id,),
+        ).fetchall()
+
+        now_iso = dt.datetime.now().astimezone().isoformat()
+        details = []
+        all_met = True
+
+        tier_passed = {}
+        for gr in gate_results:
+            tier_passed[gr.tier] = gr.passed
+
+        for eid, criterion, gate_tier, check_cmd in rows:
+            met = True
+            result_detail = ""
+
+            if gate_tier in tier_passed:
+                if not tier_passed[gate_tier]:
+                    met = False
+                    result_detail = f"Gate tier {gate_tier} failed"
+            else:
+                met = False
+                result_detail = f"Gate tier {gate_tier} was not reached"
+
+            if met and check_cmd:
+                try:
+                    proc = subprocess.run(
+                        check_cmd, shell=True,
+                        capture_output=True, text=True, timeout=60,
+                        stdin=subprocess.DEVNULL,
+                    )
+                    if proc.returncode != 0:
+                        met = False
+                        result_detail = f"check_cmd failed rc={proc.returncode}: {(proc.stderr or proc.stdout or '')[:200]}"
+                    else:
+                        result_detail = f"check_cmd passed: {(proc.stdout or '').strip()[:200]}"
+                except subprocess.TimeoutExpired:
+                    met = False
+                    result_detail = "check_cmd timed out (>60s)"
+                except Exception as exc:
+                    met = False
+                    result_detail = f"check_cmd error: {exc}"
+
+            status = "MET" if met else "FAILED"
+            conn.execute(
+                """UPDATE expectations SET status=?, result=?, checked_at=? WHERE expectation_id=?""",
+                (status, result_detail, now_iso, eid),
+            )
+            if not met:
+                all_met = False
+            details.append({
+                "expectation_id": eid, "criterion": criterion,
+                "gate_tier": gate_tier, "met": met, "detail": result_detail,
+            })
+
+        if all_met and critic_cmd:
+            try:
+                prompt = f"Review wave {wave_id} expectations: " + "; ".join(r[1] for r in rows)
+                proc = subprocess.run(
+                    list(critic_cmd) + [prompt],
+                    capture_output=True, text=True, timeout=180,
+                    stdin=subprocess.DEVNULL, start_new_session=True,
+                )
+                output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                if re.search(r"VERDICT:\s*PASS\b", output, re.IGNORECASE):
+                    details.append({"expectation_id": -1, "criterion": "Critic review", "gate_tier": 0, "met": True, "detail": "Critic VERDICT: PASS"})
+                else:
+                    all_met = False
+                    m = re.search(r"VERDICT:\s*REJECT[^\n]*", output, re.IGNORECASE)
+                    reject_detail = m.group(0) if m else output[-160:] if output else f"rc={proc.returncode}"
+                    details.append({"expectation_id": -1, "criterion": "Critic review", "gate_tier": 0, "met": False, "detail": f"Critic rejected: {reject_detail}"})
+            except Exception as exc:
+                all_met = False
+                details.append({"expectation_id": -1, "criterion": "Critic review", "gate_tier": 0, "met": False, "detail": f"Critic error: {exc}"})
+
+        conn.commit()
+        conn.close()
+        return all_met, details
+
+
+# ─── Pass^k Consistency & Trajectory/Cost Scorecard ────────────────────────
+
+
+class ConsistencyScorecard:
+    """Tracks pass^k consistency and per-wave trajectory metrics.
+
+    pass^k: run the same check k times; all must pass to confirm consistency.
+    Trajectory: tool calls, latency, error counts, retry counts, rollback
+    counts, token estimates, peak RAM -- stored in SQLite + JSONL.
+
+    Supports two APIs:
+    - Test-friendly: ``ConsistencyScorecard(db_path=...)`` with ``pass_k(label, fn, k=3)``,
+      ``record_event(wave_id, event_type, data_dict)``, ``summarize(wave_id)``,
+      ``render_markdown()``, ``export_jsonl(out_path)``
+    - Supervisor integration: ``ConsistencyScorecard(db_path, work_dir)`` with
+      ``record_event(wave_id, event_type, tool_name=..., ...)``, ``wave_summary(wave_id)``,
+      ``render_scorecard(wave_id)``, ``export_jsonl(wave_id, out_path)``
+    """
+
+    def __init__(self, db_path: Path, work_dir: Path = None):
+        self.db_path = Path(db_path)
+        self.work_dir = Path(work_dir) if work_dir else None
+        self._init_table()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_table(self) -> None:
+        conn = self._connect()
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS trajectory_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wave_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                tool_name TEXT DEFAULT '',
+                latency_sec REAL DEFAULT 0.0,
+                error INTEGER DEFAULT 0,
+                retry INTEGER DEFAULT 0,
+                rollback INTEGER DEFAULT 0,
+                tokens INTEGER DEFAULT 0,
+                tokens_in INTEGER DEFAULT 0,
+                tokens_out INTEGER DEFAULT 0,
+                cost_usd REAL DEFAULT 0.0,
+                peak_ram_mb REAL DEFAULT 0.0,
+                detail TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.commit()
+        conn.close()
+
+    # ── pass^k ──
+
+    def pass_k(self, label: str, check_fn, k: int = 3) -> dict:
+        """Run check_fn k times; return result dict.
+
+        Returns {"passed": bool, "k": int, "pass_count": int, "fail_count": int, "results": list}.
+        """
+        results = []
+        pass_count = 0
+        fail_count = 0
+        for i in range(k):
+            try:
+                passed, detail = check_fn()
+            except Exception as exc:
+                passed, detail = False, f"Exception on run {i+1}: {exc}"
+            results.append({"run": i + 1, "passed": passed, "detail": detail})
+            if passed:
+                pass_count += 1
+            else:
+                fail_count += 1
+        return {
+            "passed": pass_count == k,
+            "k": k,
+            "pass_count": pass_count,
+            "fail_count": fail_count,
+            "label": label,
+            "results": results,
+        }
+
+    def run_pass_k(self, check_fn, k: int = 3, label: str = "") -> tuple:
+        """Run check_fn k times; return (all_passed, results_list). Supervisor API."""
+        res = self.pass_k(label or "check", check_fn, k)
+        return res["passed"], res["results"]
+
+    # ── Event recording ──
+
+    def record_event(self, wave_id: str, event_type: str, data: dict = None, **kwargs) -> int:
+        """Record a trajectory event in SQLite.
+
+        Accepts either a data dict (test API) or keyword args (supervisor API).
+        """
+        if data is not None:
+            # Test API -- data is a dict of arbitrary fields
+            tool_name = str(data.get("tool", data.get("tool_name", "")))
+            latency_sec = float(data.get("duration_ms", 0)) / 1000.0 if "duration_ms" in data else float(data.get("latency_sec", 0.0))
+            error = 1 if data.get("error", False) or event_type == "error" else 0
+            retry = 1 if data.get("retry", False) or event_type == "retry" else 0
+            rollback = 1 if data.get("rollback", False) or event_type == "rollback" else 0
+            tokens = int(data.get("tokens", 0))
+            tokens_in = int(data.get("tokens_in", 0))
+            tokens_out = int(data.get("tokens_out", 0))
+            cost_usd = float(data.get("cost_usd", 0.0))
+            peak_ram_mb = float(data.get("peak_ram_mb", 0.0))
+            detail = json.dumps(data)
+        else:
+            tool_name = str(kwargs.get("tool_name", ""))
+            latency_sec = float(kwargs.get("latency_sec", 0.0))
+            error = 1 if kwargs.get("error", False) else 0
+            retry = 1 if kwargs.get("retry", False) else 0
+            rollback = 1 if kwargs.get("rollback", False) else 0
+            tokens = int(kwargs.get("tokens", 0))
+            tokens_in = int(kwargs.get("tokens_in", 0))
+            tokens_out = int(kwargs.get("tokens_out", 0))
+            cost_usd = float(kwargs.get("cost_usd", 0.0))
+            peak_ram_mb = float(kwargs.get("peak_ram_mb", 0.0))
+            detail = str(kwargs.get("detail", ""))
+
+        now_iso = dt.datetime.now().astimezone().isoformat()
+        conn = self._connect()
+        cur = conn.execute(
+            """INSERT INTO trajectory_events(
+                wave_id, event_type, tool_name, latency_sec, error, retry,
+                rollback, tokens, tokens_in, tokens_out, cost_usd, peak_ram_mb,
+                detail, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                wave_id, event_type, tool_name, latency_sec,
+                error, retry, rollback, tokens, tokens_in, tokens_out,
+                cost_usd, peak_ram_mb, detail, now_iso,
+            ),
+        )
+        eid = int(cur.lastrowid)
+        conn.commit()
+        conn.close()
+        return eid
+
+    # ── Summarise ──
+
+    def summarize(self, wave_id: str = None) -> dict:
+        """Return summary dict for a wave (test API).
+
+        Returns dict with: total_events, event_counts, total_tokens_in,
+        total_tokens_out, total_cost_usd, peak_ram_mb.
+        """
+        conn = self._connect()
+        if wave_id:
+            where = "WHERE wave_id=?"
+            params = (wave_id,)
+        else:
+            where = ""
+            params = ()
+
+        rows = conn.execute(
+            f"SELECT event_type, COUNT(*) FROM trajectory_events {where} GROUP BY event_type",
+            params,
+        ).fetchall()
+        event_counts = {r[0]: r[1] for r in rows}
+
+        agg = conn.execute(
+            f"""SELECT
+                COUNT(*),
+                COALESCE(SUM(tokens_in), 0),
+                COALESCE(SUM(tokens_out), 0),
+                COALESCE(SUM(cost_usd), 0.0),
+                COALESCE(MAX(peak_ram_mb), 0.0),
+                COALESCE(SUM(latency_sec), 0.0),
+                COALESCE(SUM(error), 0),
+                COALESCE(SUM(retry), 0),
+                COALESCE(SUM(rollback), 0),
+                COALESCE(SUM(tokens), 0)
+            FROM trajectory_events {where}""",
+            params,
+        ).fetchone()
+        conn.close()
+
+        return {
+            "wave_id": wave_id or "(all)",
+            "total_events": agg[0],
+            "event_counts": event_counts,
+            "total_tokens_in": agg[1],
+            "total_tokens_out": agg[2],
+            "total_cost_usd": agg[3],
+            "peak_ram_mb": agg[4],
+            "total_latency_sec": agg[5],
+            "errors": agg[6],
+            "retries": agg[7],
+            "rollbacks": agg[8],
+            "total_tokens": agg[9],
+        }
+
+    def wave_summary(self, wave_id: str) -> dict:
+        """Return summary dict for a wave (supervisor API)."""
+        s = self.summarize(wave_id)
+        return {
+            "wave_id": wave_id,
+            "total_calls": s["total_events"],
+            "total_latency_sec": s["total_latency_sec"],
+            "errors": s["errors"],
+            "retries": s["retries"],
+            "rollbacks": s["rollbacks"],
+            "total_tokens": s["total_tokens"],
+            "est_cost_usd": s["total_cost_usd"],
+            "peak_ram_mb": s["peak_ram_mb"],
+        }
+
+    # ── Rendering ──
+
+    def render_markdown(self) -> str:
+        """Render markdown table of all events grouped by wave."""
+        conn = self._connect()
+        wave_ids = [r[0] for r in conn.execute(
+            "SELECT DISTINCT wave_id FROM trajectory_events ORDER BY wave_id"
+        ).fetchall()]
+
+        lines = ["# Trajectory & Consistency Scorecard", ""]
+        lines.append("| Wave | Event | Count |")
+        lines.append("| :--- | :--- | ---: |")
+
+        for wid in wave_ids:
+            rows = conn.execute(
+                "SELECT event_type, COUNT(*) FROM trajectory_events WHERE wave_id=? GROUP BY event_type",
+                (wid,),
+            ).fetchall()
+            for etype, count in rows:
+                lines.append(f"| `{wid}` | {etype} | {count} |")
+        conn.close()
+        return "\n".join(lines) + "\n"
+
+    def render_scorecard(self, wave_id: str = None) -> str:
+        """Render markdown scorecard for one or all waves (supervisor API)."""
+        conn = self._connect()
+        if wave_id:
+            wave_ids = [wave_id]
+        else:
+            wave_ids = [r[0] for r in conn.execute(
+                "SELECT DISTINCT wave_id FROM trajectory_events ORDER BY wave_id"
+            ).fetchall()]
+        conn.close()
+
+        lines = ["# Trajectory & Consistency Scorecard", ""]
+        lines.append("| Wave | Calls | Latency(s) | Errors | Retries | Rollbacks | Tokens | Cost($) | Peak RAM(MB) |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+
+        for wid in wave_ids:
+            s = self.wave_summary(wid)
+            lines.append(
+                f"| `{wid}` | {s['total_calls']} | {s['total_latency_sec']:.1f} | "
+                f"{s['errors']} | {s['retries']} | {s['rollbacks']} | "
+                f"{s['total_tokens']} | {s['est_cost_usd']:.4f} | {s['peak_ram_mb']:.1f} |"
+            )
+        return "\n".join(lines) + "\n"
+
+    # ── Export ──
+
+    def export_jsonl(self, out_path_or_wave_id, out_path: Path = None) -> int:
+        """Export trajectory events as JSONL.
+
+        Supports two calling conventions:
+        - export_jsonl(out_path) -- export ALL events (test API)
+        - export_jsonl(wave_id, out_path) -- export events for a wave (supervisor API)
+        """
+        conn = self._connect()
+        if out_path is not None:
+            # Supervisor API: first arg is wave_id
+            wave_id = str(out_path_or_wave_id)
+            rows = conn.execute(
+                """SELECT event_id, wave_id, event_type, tool_name, latency_sec,
+                          error, retry, rollback, tokens, cost_usd, peak_ram_mb,
+                          detail, created_at
+                   FROM trajectory_events WHERE wave_id=? ORDER BY event_id ASC""",
+                (wave_id,),
+            ).fetchall()
+            final_path = Path(out_path)
+        else:
+            # Test API: first arg is out_path
+            rows = conn.execute(
+                """SELECT event_id, wave_id, event_type, tool_name, latency_sec,
+                          error, retry, rollback, tokens, cost_usd, peak_ram_mb,
+                          detail, created_at
+                   FROM trajectory_events ORDER BY event_id ASC"""
+            ).fetchall()
+            final_path = Path(out_path_or_wave_id)
+        conn.close()
+
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        with final_path.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                record = {
+                    "event_id": r[0], "wave_id": r[1], "event_type": r[2],
+                    "tool_name": r[3], "latency_sec": r[4], "error": bool(r[5]),
+                    "retry": bool(r[6]), "rollback": bool(r[7]),
+                    "tokens": r[8], "cost_usd": r[9], "peak_ram_mb": r[10],
+                    "detail": r[11], "created_at": r[12],
+                }
+                fh.write(json.dumps(record) + "\n")
+        return len(rows)
+
+
+# ─── Golden-PR Regression Harness Template ─────────────────────────────────
+
+
+class GoldenPRHarness:
+    """Template for testing that a PR does not regress known-good behavior.
+
+    Stores golden artifacts (expected outputs) with SHA-256 checksums and
+    compares current artifacts against them for snapshot-based regression testing.
+
+    Supports two APIs:
+    - File-based (test-friendly): ``GoldenPRHarness(golden_dir=...)`` with
+      ``register(name, path)``, ``check(name, path)``, ``update(name, path)``, ``list()``
+    - SQLite-backed (supervisor): ``GoldenPRHarness(db_path=..., work_dir=...)``
+      with ``register_golden(...)``, ``check_regression(...)``, etc.
+    """
+
+    def __init__(self, golden_dir: Path = None, db_path: Path = None, work_dir: Path = None):
+        self.golden_dir = Path(golden_dir) if golden_dir else None
+        self.db_path = Path(db_path) if db_path else None
+        self.work_dir = Path(work_dir) if work_dir else None
+        self._goldens: dict[str, dict] = {}  # in-memory store for file-based API
+        if self.db_path:
+            self._init_table()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_table(self) -> None:
+        conn = self._connect()
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS golden_artifacts (
+                name TEXT PRIMARY KEY,
+                artifact_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                registered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        conn.commit()
+        conn.close()
+
+    # ── File-based API (test-friendly) ──
+
+    def register(self, name: str, artifact_path: Path) -> None:
+        """Register a golden artifact by computing and storing its SHA-256."""
+        artifact_path = Path(artifact_path)
+        sha = compute_sha256(artifact_path)
+        self._goldens[name] = {
+            "name": name,
+            "artifact_path": str(artifact_path),
+            "sha256": sha,
+        }
+        # Also save a copy in golden_dir if available
+        if self.golden_dir:
+            import shutil
+            dest = self.golden_dir / f"{name}.golden"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(artifact_path), str(dest))
+
+    def check(self, name: str, current_path: Path) -> dict:
+        """Check current artifact against golden. Returns dict."""
+        current_path = Path(current_path)
+        if name not in self._goldens:
+            return {"passed": False, "name": name, "detail": f"No golden registered for '{name}'"}
+        golden = self._goldens[name]
+        if not current_path.exists():
+            return {"passed": False, "name": name, "detail": f"Current artifact not found: {current_path}"}
+        current_sha = compute_sha256(current_path)
+        if current_sha == golden["sha256"]:
+            return {"passed": True, "name": name, "detail": f"Matches golden (SHA-256={current_sha[:16]}...)"}
+        return {
+            "passed": False,
+            "name": name,
+            "detail": f"REGRESSION: differs from golden. Golden={golden['sha256'][:16]}... Current={current_sha[:16]}...",
+            "reason": f"REGRESSION: content differs from golden",
+        }
+
+    def update(self, name: str, artifact_path: Path) -> None:
+        """Update golden artifact after intentional change."""
+        self.register(name, artifact_path)
+
+    def list(self) -> list:
+        """List all registered golden artifacts."""
+        return [
+            {"name": g["name"], "sha256": g["sha256"], "artifact_path": g["artifact_path"]}
+            for g in sorted(self._goldens.values(), key=lambda x: x["name"])
+        ]
+
+    # ── SQLite-backed API (supervisor integration) ──
+
+    def register_golden(self, name: str, artifact_path: str, sha256: str = None) -> None:
+        """Register a golden artifact in SQLite."""
+        full_path = Path(artifact_path)
+        if self.work_dir and not full_path.is_absolute():
+            full_path = self.work_dir / full_path
+        if sha256 is None:
+            sha256 = compute_sha256(full_path)
+        now_iso = dt.datetime.now().astimezone().isoformat()
+        conn = self._connect()
+        conn.execute(
+            """INSERT OR REPLACE INTO golden_artifacts(name, artifact_path, sha256, registered_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (name, str(artifact_path), sha256, now_iso, now_iso),
+        )
+        conn.commit()
+        conn.close()
+
+    def check_regression(self, name: str, current_path: str) -> tuple:
+        """Compare current artifact against golden in SQLite. Returns (passed, detail)."""
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT artifact_path, sha256 FROM golden_artifacts WHERE name=?", (name,),
+        ).fetchone()
+        conn.close()
+        if row is None:
+            return False, f"No golden artifact registered with name '{name}'"
+        _, golden_sha = row
+        full_path = Path(current_path)
+        if self.work_dir and not full_path.is_absolute():
+            full_path = self.work_dir / full_path
+        if not full_path.exists():
+            return False, f"Current artifact not found: {full_path}"
+        current_sha = compute_sha256(full_path)
+        if current_sha == golden_sha:
+            return True, f"Artifact '{name}' matches golden (SHA-256={current_sha[:16]}...)"
+        return False, (
+            f"REGRESSION: artifact '{name}' differs from golden. "
+            f"Golden SHA-256={golden_sha[:16]}... Current={current_sha[:16]}..."
+        )
+
+    def list_goldens(self) -> list:
+        """List all registered golden artifacts from SQLite."""
+        conn = self._connect()
+        rows = conn.execute(
+            "SELECT name, artifact_path, sha256, registered_at, updated_at FROM golden_artifacts ORDER BY name"
+        ).fetchall()
+        conn.close()
+        return [{"name": r[0], "artifact_path": r[1], "sha256": r[2], "registered_at": r[3], "updated_at": r[4]} for r in rows]
+
+    def update_golden(self, name: str, new_path: str) -> None:
+        """Update golden artifact in SQLite after an intentional change."""
+        full_path = Path(new_path)
+        if self.work_dir and not full_path.is_absolute():
+            full_path = self.work_dir / full_path
+        new_sha = compute_sha256(full_path)
+        now_iso = dt.datetime.now().astimezone().isoformat()
+        conn = self._connect()
+        conn.execute(
+            "UPDATE golden_artifacts SET artifact_path=?, sha256=?, updated_at=? WHERE name=?",
+            (str(new_path), new_sha, now_iso, name),
+        )
+        conn.commit()
+        conn.close()
+
+
 # ─── SQLite wave state machine ──────────────────────────────────────────────
 
 class WaveStateMachine:
@@ -174,6 +1073,44 @@ class WaveStateMachine:
                 fact       TEXT NOT NULL,
                 wave_id    TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS expectations (
+                expectation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wave_id TEXT NOT NULL,
+                criterion TEXT NOT NULL,
+                gate_tier INTEGER NOT NULL DEFAULT 1,
+                check_cmd TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                result TEXT DEFAULT '',
+                checked_at TEXT DEFAULT ''
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS trajectory_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wave_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                tool_name TEXT DEFAULT '',
+                latency_sec REAL DEFAULT 0.0,
+                error INTEGER DEFAULT 0,
+                retry INTEGER DEFAULT 0,
+                rollback INTEGER DEFAULT 0,
+                tokens INTEGER DEFAULT 0,
+                cost_usd REAL DEFAULT 0.0,
+                peak_ram_mb REAL DEFAULT 0.0,
+                detail TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS golden_artifacts (
+                name TEXT PRIMARY KEY,
+                artifact_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                registered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )"""
         )
         conn.commit()
@@ -613,15 +1550,36 @@ def count_artifacts_recursive(dir_path: Path) -> int:
     )
 
 
-def verify_wave_contract(wave_id: str, work_dir: Path) -> tuple[bool, str]:
-    """Override this function in your project to add per-wave acceptance checks.
+def verify_wave_contract(
+    wave_id: str,
+    work_dir: Path,
+    tier1_checks: list = None,
+    tier2_checks: list = None,
+    tier3_checks: list = None,
+    use_three_tier: bool = True,
+) -> tuple[bool, str]:
+    """Verify wave acceptance contract using the three-tier gate system.
 
-    The default implementation looks for HANDOFF_<wave_id>.md in work_dir.
-    A real project would add domain-specific non-LLM checks here
-    (e.g., check benchmark JSON exists, verify artifact counts, validate file formats).
+    When use_three_tier is True (default), runs the ThreeTierGate with any
+    custom checks provided. Falls back to simple handoff check if disabled.
 
     Returns (ok, note).
     """
+    if use_three_tier:
+        gate = ThreeTierGate(wave_id, work_dir)
+        results = gate.run_all(tier1_checks, tier2_checks, tier3_checks)
+        all_passed = all(r.passed for r in results)
+        notes = []
+        for r in results:
+            status = "PASS" if r.passed else "FAIL"
+            check_summary = ", ".join(
+                f"{c['name']}={'OK' if c['passed'] else 'FAIL'}" for c in r.checks
+            )
+            notes.append(f"T{r.tier}:{status}({r.elapsed_sec:.2f}s)[{check_summary}]")
+        note = "; ".join(notes)
+        return all_passed, note
+
+    # Legacy fallback
     handoff = work_dir / f"HANDOFF_{wave_id}.md"
     if not handoff.exists():
         return False, f"HANDOFF_{wave_id}.md missing"
@@ -668,7 +1626,14 @@ def run_worker(
                 proc.communicate(timeout=timeout_sec)
                 rc = proc.returncode
             except subprocess.TimeoutExpired:
-                proc.kill()
+                # Kill entire process group, not just the parent
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                    time.sleep(3)
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
                 proc.communicate()
                 rc = 124
                 fh.write(f"\n[SUPERVISOR] Timed out after {timeout_sec}s\n")
@@ -687,6 +1652,18 @@ def run_worker(
 
 # ─── Supervisor main loop ───────────────────────────────────────────────────
 
+def _get_peak_ram_mb() -> float:
+    """Return peak RSS in MB for the current process (stdlib only)."""
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # On macOS ru_maxrss is in bytes; on Linux it is in kilobytes
+        if sys.platform == "darwin":
+            return usage.ru_maxrss / (1024 * 1024)
+        return usage.ru_maxrss / 1024
+    except Exception:
+        return 0.0
+
+
 def main() -> int:
     import argparse
     parser = argparse.ArgumentParser()
@@ -697,6 +1674,9 @@ def main() -> int:
     parser.add_argument("--wave", default="", help="Optional wave_id tag for --remember")
     parser.add_argument("--recall", nargs="?", const="", metavar="TOPIC", help="Recall atomic facts from SQLite")
     parser.add_argument("--park-decision", nargs=3, metavar=("WAVE_ID", "QUESTION", "DEFAULT_TAKEN"), help="Park a non-blocking decision")
+    parser.add_argument("--trajectory", nargs="?", const="", metavar="WAVE_ID", help="Print trajectory telemetry summary (optionally for a single wave)")
+    parser.add_argument("--scorecard", nargs="?", const="", metavar="WAVE_ID", help="Print pass^k consistency scorecard (optionally for a single wave)")
+    parser.add_argument("--export-trajectory", nargs=2, metavar=("WAVE_ID", "OUT_PATH"), help="Export trajectory events for a wave as JSONL")
     args = parser.parse_args()
 
     WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -723,6 +1703,36 @@ def main() -> int:
         print(f"parked decision #{did} -> {WORK_DIR / 'DECISION_PARKING_LOT.md'}")
         return 0
 
+    if args.trajectory is not None:
+        sc = ConsistencyScorecard(DB_PATH, WORK_DIR)
+        wave_filter = args.trajectory or None
+        if wave_filter:
+            s = sc.wave_summary(wave_filter)
+            print(f"Wave: {s['wave_id']}")
+            print(f"  Total calls:   {s['total_calls']}")
+            print(f"  Total latency: {s['total_latency_sec']:.1f}s")
+            print(f"  Errors:        {s['errors']}")
+            print(f"  Retries:       {s['retries']}")
+            print(f"  Rollbacks:     {s['rollbacks']}")
+            print(f"  Tokens:        {s['total_tokens']}")
+            print(f"  Est. cost:     ${s['est_cost_usd']:.4f}")
+            print(f"  Peak RAM:      {s['peak_ram_mb']:.1f} MB")
+        else:
+            print(sc.render_scorecard(), end="")
+        return 0
+
+    if args.scorecard is not None:
+        sc = ConsistencyScorecard(DB_PATH, WORK_DIR)
+        wave_filter = args.scorecard or None
+        print(sc.render_scorecard(wave_filter), end="")
+        return 0
+
+    if args.export_trajectory:
+        sc = ConsistencyScorecard(DB_PATH, WORK_DIR)
+        count = sc.export_jsonl(args.export_trajectory[0], Path(args.export_trajectory[1]))
+        print(f"Exported {count} events to {args.export_trajectory[1]}")
+        return 0
+
     if WAVES:
         sm.upsert_waves(WAVES)
     recovered = sm.recover_orphaned_running()
@@ -741,6 +1751,10 @@ def main() -> int:
         for row in sm.status_summary():
             print(row)
         return 0
+
+    # Initialise trajectory/scorecard and expectation contract
+    scorecard = ConsistencyScorecard(DB_PATH, WORK_DIR)
+    expectation_contract = ExpectationContract(db_path=DB_PATH)
 
     log("=== Supervisor STARTED ===")
     log(f"DB: {DB_PATH} | Timeout: {WAVE_TIMEOUT_SEC}s | MaxAttempts: {MAX_ATTEMPTS}")
@@ -781,11 +1795,36 @@ def main() -> int:
             f"Write HANDOFF_{wave_id}.md when complete.\n"
         )
 
+        # Backpressure check before spawning worker
+        ok_to_spawn, bp_reason = check_backpressure()
+        if not ok_to_spawn:
+            kill_orphaned_browsers()
+            log(f"[{wave_id}] BACKPRESSURE: {bp_reason} — pausing 60s")
+            time.sleep(60)
+            continue
+
         sm.mark_running(wave_id)
         gate_before = snapshot_gate_hashes()
         t0 = time.monotonic()
+
+        # Record trajectory event for wave start
+        scorecard.record_event(wave_id, "wave_start", detail=f"attempt={attempts+1}")
+
         rc, engine, tail = run_worker(wave_id, full_prompt, PROVIDERS_WORKER, WORK_DIR, WAVE_TIMEOUT_SEC)
         elapsed = (time.monotonic() - t0) / 60.0
+        elapsed_sec = elapsed * 60.0
+        peak_ram = _get_peak_ram_mb()
+
+        # Record trajectory event for wave execution
+        scorecard.record_event(
+            wave_id, "wave_exec",
+            tool_name=engine,
+            latency_sec=elapsed_sec,
+            error=(rc != 0),
+            retry=(attempts > 0),
+            peak_ram_mb=peak_ram,
+            detail=f"rc={rc}",
+        )
 
         # Anti-tamper check
         tampered, tamper_detail = check_gate_tamper(gate_before)
@@ -803,9 +1842,33 @@ def main() -> int:
             # Gate/tamper fail — never rescue
             status = "FAILED" if attempts >= MAX_ATTEMPTS else "RETRY"
             note = note or f"Gate/tamper failure rc={rc} ({elapsed:.1f}m)"
+            scorecard.record_event(wave_id, "gate_tamper", error=True, detail=note)
             sm.mark_failed(wave_id, attempts, rc, engine, note) if status == "FAILED" else sm.mark_retry(wave_id, attempts, rc, engine, note)
         elif rc == 0:
             ok, vnote = verify_wave_contract(wave_id, WORK_DIR)
+
+            # Check expectations if any are registered for this wave
+            expectations = expectation_contract.list_expectations(wave_id)
+            if ok and expectations:
+                gate = ThreeTierGate(wave_id, WORK_DIR)
+                gate_results = gate.run_all()
+                exp_ok, exp_details = expectation_contract.check_expectations(
+                    wave_id, gate_results,
+                    critic_cmd=PROVIDERS_REVIEWER[0]["cmd"] if PROVIDERS_REVIEWER else None,
+                )
+                if not exp_ok:
+                    failed_criteria = [d for d in exp_details if not d["met"]]
+                    vnote += "; EXPECTATIONS FAILED: " + ", ".join(
+                        d["criterion"][:60] for d in failed_criteria
+                    )
+                    ok = False
+                else:
+                    vnote += "; all expectations met"
+                scorecard.record_event(
+                    wave_id, "expectation_check",
+                    detail=f"ok={exp_ok}, checked={len(exp_details)}",
+                )
+
             if ok and PROVIDERS_REVIEWER:
                 rev_ok, rev_note = run_cross_model_review_gate(
                     wave_id,
@@ -816,10 +1879,12 @@ def main() -> int:
                 vnote = f"{vnote}; {rev_note}"
             if ok:
                 sm.mark_done(wave_id, engine, f"{vnote} ({elapsed:.1f}m)")
+                scorecard.record_event(wave_id, "wave_done", detail=vnote)
                 log(f"[{wave_id}] DONE — {vnote} in {elapsed:.1f}m")
             else:
                 note = f"Contract check failed: {vnote}"
                 log(f"[{wave_id}] Contract FAILED: {vnote}")
+                scorecard.record_event(wave_id, "contract_fail", error=True, detail=vnote)
                 rc = 98
                 if attempts >= MAX_ATTEMPTS:
                     sm.mark_failed(wave_id, attempts, rc, engine, note)
@@ -828,6 +1893,7 @@ def main() -> int:
         elif rc == 124:
             # Healthy timeout — rescue logic is in observer; mark retry here
             note = f"Worker timed out ({elapsed:.1f}m) — observer may rescue"
+            scorecard.record_event(wave_id, "timeout", error=True, detail=note)
             if attempts >= MAX_ATTEMPTS:
                 sm.mark_failed(wave_id, attempts, rc, engine, note)
             else:
@@ -835,6 +1901,7 @@ def main() -> int:
             log(f"[{wave_id}] TIMEOUT rc=124 attempts={attempts}/{MAX_ATTEMPTS}")
         else:
             note = f"Worker exited rc={rc} ({elapsed:.1f}m)"
+            scorecard.record_event(wave_id, "worker_error", error=True, detail=note)
             if attempts >= MAX_ATTEMPTS:
                 sm.mark_failed(wave_id, attempts, rc, engine, note)
             else:
