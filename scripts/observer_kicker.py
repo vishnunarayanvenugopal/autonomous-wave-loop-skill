@@ -69,6 +69,7 @@ OPT_TIMEOUT_SEC = 480      # 8 min max per optimizer run
 STUCK_CHILD_IDLE_SEC = 240       # kill hung curl/network child
 STUCK_WORKER_IDLE_SEC = 420      # kick frozen worker
 MIN_WORKER_GRACE_SEC = 180       # never kick a freshly launched worker in its first 3m
+DETERMINISTIC_SPIN_THRESHOLD = 4 # identical consecutive tool calls triggering $0 spin-loop kick
 PRE_TIMEOUT_CHECKPOINT_RATIO = 0.85  # force checkpoint at 85% of WAVE_TIMEOUT_SEC
 WAVE_TIMEOUT_SEC = 2700          # default slice duration (keep in sync with supervisor.py)
 JSONL_HEADER_SCAN_LINES = 40     # CLI runtimes may emit metadata lines before # WAVE header
@@ -469,6 +470,52 @@ def should_trigger_pre_timeout_checkpoint(
     return elapsed_sec >= (wave_timeout_sec * ratio)
 
 
+def detect_deterministic_spin_loop(
+    jsonl_path: Path,
+    threshold: int = DETERMINISTIC_SPIN_THRESHOLD,
+    scan_lines: int = 80,
+) -> tuple[bool, str]:
+    """Detect N identical consecutive (tool_name, canonical_input) calls at $0 LLM cost.
+
+    Inspired by circuit-breaker patterns in autonomous coding loops so repeated
+    identical failing calls are stopped on the 90 s tick instead of waiting for
+    the 8-minute LLM check-in.
+    """
+    if threshold < 2 or not jsonl_path.exists():
+        return False, ""
+    try:
+        lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()[-scan_lines:]
+    except Exception:
+        return False, ""
+
+    calls: list[str] = []
+    for ln in lines:
+        try:
+            d = json.loads(ln)
+        except Exception:
+            continue
+        content = d.get("message", {}).get("content", "")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                tname = str(part.get("name", ""))
+                tinp = part.get("input") if isinstance(part.get("input"), dict) else {}
+                try:
+                    canon = json.dumps(tinp, sort_keys=True, separators=(",", ":"))
+                except Exception:
+                    canon = str(tinp)
+                calls.append(f"{tname}:{canon}")
+
+    if len(calls) < threshold:
+        return False, ""
+    tail = calls[-threshold:]
+    if len(set(tail)) == 1:
+        sig = tail[0]
+        return True, (sig[:120] + ("..." if len(sig) > 120 else ""))
+    return False, ""
+
+
 def next_pending_wave_id() -> str:
     if not DB_PATH.exists():
         return "UNKNOWN"
@@ -820,6 +867,18 @@ def main() -> int:
             killed = kill_hung_subcommands(worker_pid, idle_sec)
             for kc in killed:
                 log(f"[{wave_id}] AUTO-UNBLOCKED hung child: {kc}")
+
+        # Zero-LLM 90 s deterministic spin-loop circuit breaker (identical tool calls)
+        if not transcript_stale and elapsed_sec >= MIN_WORKER_GRACE_SEC and jsonl_path:
+            is_spin, spin_sig = detect_deterministic_spin_loop(jsonl_path, DETERMINISTIC_SPIN_THRESHOLD)
+            if is_spin:
+                log(f"[{wave_id}] DETERMINISTIC SPIN_LOOP ({DETERMINISTIC_SPIN_THRESHOLD}x identical): {spin_sig}")
+                if tail_text:
+                    run_observer_agent(wave_id, worker_pid, elapsed_min, idle_sec, tail_text)
+                kick_worker(worker_pid, f"{wave_id} deterministic SPIN_LOOP ({DETERMINISTIC_SPIN_THRESHOLD}x identical tool call)")
+                last_checkin = 0.0
+                time.sleep(10)
+                continue
 
         attempt_key = f"{wave_id}:{worker_pid}"
         need_pre_timeout = should_trigger_pre_timeout_checkpoint(

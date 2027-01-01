@@ -219,6 +219,19 @@ Every 90 seconds:
    JSON persistence, and `count_artifacts_recursive()` uses `rglob("*")` so
    categorized subdirectories are counted accurately.
 
+7. **Zero-LLM spin-loop circuit breaker (`v1.2.0`)** — every 90 s tick checks
+   `detect_deterministic_spin_loop()` for `>= 4` identical consecutive
+   `(tool_name, canonical_json_input)` calls and kicks immediately at $0 LLM cost.
+
+8. **Decision Parking Lot, Atomic Fact Memory, Metric Ratchet & Cross-Model Gate (`v1.2.0`)** —
+   SQLite adds `decisions` (non-blocking 3 AM escalation queue exported to
+   `DECISION_PARKING_LOT.md` and surfaced by `preinvocation_hook.py`) and `facts`
+   (WAL-safe shared memory via `--remember` / `--recall`). `MetricRatchet` stores
+   monotonic best values under `meta.ratchet:<metric>` to reject regressions.
+   Configuring `PROVIDERS_REVIEWER` enables an independent critic CLI requiring
+   `VERDICT: PASS` before marking a wave `DONE`, and `--dashboard` renders a
+   live ASCII summary.
+
 ### 8-minute lightweight LLM check-in
 
 Every 8 minutes (and immediately on wave change, stall detection, or elapsed

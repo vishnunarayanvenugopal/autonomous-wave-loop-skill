@@ -825,5 +825,128 @@ class TestOperationalHardening(unittest.TestCase):
         self.assertFalse(ok.should_trigger_pre_timeout_checkpoint(2500.0, 2700.0, 0.85, True))
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. v1.2.0 borrowed ecosystem primitives
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestBorrowedEcosystemPrimitives(unittest.TestCase):
+
+    def test_detect_deterministic_spin_loop_4x_identical(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmpd:
+            jf = Path(tmpd) / "spin.jsonl"
+            same_call = json.dumps({"message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}}]}})
+            other_call = json.dumps({"message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "git status"}}]}})
+
+            jf.write_text("\n".join([other_call, same_call, same_call, same_call]) + "\n", encoding="utf-8")
+            spin, sig = ok.detect_deterministic_spin_loop(jf, threshold=4)
+            self.assertFalse(spin)
+            self.assertEqual(sig, "")
+
+            jf.write_text("\n".join([other_call, same_call, same_call, same_call, same_call]) + "\n", encoding="utf-8")
+            spin, sig = ok.detect_deterministic_spin_loop(jf, threshold=4)
+            self.assertTrue(spin)
+            self.assertIn("Bash:", sig)
+
+            jf.write_text("\n".join([same_call, same_call, same_call, other_call]) + "\n", encoding="utf-8")
+            spin, _ = ok.detect_deterministic_spin_loop(jf, threshold=4)
+            self.assertFalse(spin)
+
+    def test_decision_parking_lot_and_preinvocation_hook(self):
+        import preinvocation_hook as ph
+        with tempfile.TemporaryDirectory() as tmpd:
+            wd = Path(tmpd)
+            db_path = wd / "queue.db"
+            export_md = wd / "DECISION_PARKING_LOT.md"
+            sm = sv.WaveStateMachine(db_path)
+            sm.add_wave("W1", "Sample", "Do X", 1)
+
+            did = sm.park_decision("W1", "Use v1 or v2 schema?", "v2 (non-breaking)", "medium", export_path=export_md)
+            self.assertGreater(did, 0)
+            self.assertTrue(export_md.is_file())
+            self.assertIn("Use v1 or v2 schema?", export_md.read_text(encoding="utf-8"))
+            self.assertEqual(len(sm.list_open_decisions()), 1)
+
+            with patch.object(ph, "WORK_DIR", wd), patch.object(ph, "DB_PATH", db_path):
+                summary = ph.wave_summary()
+            self.assertIn("Parked Decisions: 1 OPEN", summary)
+
+            sm.resolve_decision(did, "Approved v2")
+            self.assertEqual(len(sm.list_open_decisions()), 0)
+
+    def test_atomic_fact_memory_remember_and_recall(self):
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            db_path = Path(tmp.name)
+        try:
+            sm = sv.WaveStateMachine(db_path)
+            id1 = sm.remember_fact("build", "Use -race for unit tests", wave_id="W1")
+            id2 = sm.remember_fact("auth", "Token refreshes via SSO", wave_id="W2")
+            self.assertGreater(id2, id1)
+            self.assertEqual(len(sm.recall_facts("build")), 1)
+            self.assertEqual(len(sm.recall_facts()), 2)
+            md = sm.render_facts_markdown()
+            self.assertIn("## build", md)
+            self.assertIn("Use -race for unit tests", md)
+        finally:
+            db_path.unlink(missing_ok=True)
+
+    def test_metric_ratchet_higher_and_lower_directions(self):
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            db_path = Path(tmp.name)
+        try:
+            ratchet = sv.MetricRatchet(db_path)
+            # Higher is better
+            passed, _ = ratchet.evaluate("kill_score", 85.0, direction="higher", target=80.0)
+            self.assertTrue(passed)
+            passed, msg = ratchet.evaluate("kill_score", 82.0, direction="higher", target=80.0)
+            self.assertFalse(passed)
+            self.assertIn("REGRESSION", msg)
+            passed, _ = ratchet.evaluate("kill_score", 92.5, direction="higher", target=80.0)
+            self.assertTrue(passed)
+
+            # Lower is better
+            passed, _ = ratchet.evaluate("p95_sec", 240.0, direction="lower", target=300.0)
+            self.assertTrue(passed)
+            passed, msg = ratchet.evaluate("p95_sec", 260.0, direction="lower", target=300.0)
+            self.assertFalse(passed)
+            self.assertIn("REGRESSION", msg)
+            passed, _ = ratchet.evaluate("p95_sec", 190.0, direction="lower", target=300.0)
+            self.assertTrue(passed)
+
+            ratchets = ratchet.sm.list_ratchets()
+            self.assertEqual(ratchets["kill_score"], 92.5)
+            self.assertEqual(ratchets["p95_sec"], 190.0)
+        finally:
+            db_path.unlink(missing_ok=True)
+
+    def test_cross_model_review_gate_and_dashboard(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            wd = Path(tmpd)
+            handoff = wd / "HANDOFF_W1.md"
+            handoff.write_text("# Done\nAll checks passed.\n", encoding="utf-8")
+
+            pass_cmd = [sys.executable, "-c", "print('Looks solid.\\nVERDICT: PASS')"]
+            ok_pass, msg_pass = sv.run_cross_model_review_gate("W1", handoff, pass_cmd)
+            self.assertTrue(ok_pass, msg_pass)
+
+            reject_cmd = [sys.executable, "-c", "print('VERDICT: REJECT missing test proof')"]
+            ok_rej, msg_rej = sv.run_cross_model_review_gate("W1", handoff, reject_cmd)
+            self.assertFalse(ok_rej)
+            self.assertIn("missing test proof", msg_rej)
+
+            sm = sv.WaveStateMachine(wd / "queue.db")
+            sm.add_wave("W1", "First", "p1", 1)
+            sm.add_wave("W2", "Second", "p2", 2)
+            sm.mark_done("W1", "primary", "ok")
+            sm.remember_fact("env", "port=8080", "W1")
+            sm.park_decision("W2", "Merge strategy?", "squash")
+            sv.MetricRatchet(wd / "queue.db").evaluate("mks", 91.0, direction="higher")
+            dash = sv.render_dashboard(sm, wd)
+            self.assertIn("1/2 DONE", dash)
+            self.assertIn("Open Parked Decisions: 1", dash)
+            self.assertIn("Atomic Facts: 1", dash)
+            self.assertIn("mks=91.0", dash)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

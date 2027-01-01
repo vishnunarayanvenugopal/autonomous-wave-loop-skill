@@ -52,6 +52,11 @@ PROVIDERS_WORKER: list[dict] = [
     # {"id": "secondary", "cmd": ["opencode", "run", "-m", "some-model"]},
 ]
 
+# Optional independent critic/reviewer CLI for cross-model review gate
+# before mark_done (e.g. [{"id": "critic", "cmd": ["codex", "exec"]}]).
+# Must output "VERDICT: PASS" to approve; "VERDICT: REJECT" blocks DONE (rc=98).
+PROVIDERS_REVIEWER: list[dict] = []
+
 # Files whose SHA-256 must not change during any wave.
 # If modified, the file is reverted and rc=99 (TAMPER) is recorded.
 LOCKED_GATE_FILES: list[Path] = []
@@ -148,6 +153,27 @@ class WaveStateMachine:
             """CREATE TABLE IF NOT EXISTS meta (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS decisions (
+                decision_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                wave_id       TEXT NOT NULL DEFAULT '',
+                question      TEXT NOT NULL,
+                default_taken TEXT NOT NULL,
+                impact        TEXT NOT NULL DEFAULT '',
+                status        TEXT NOT NULL DEFAULT 'OPEN',
+                resolution    TEXT NOT NULL DEFAULT '',
+                created_at    TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS facts (
+                fact_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic      TEXT NOT NULL,
+                fact       TEXT NOT NULL,
+                wave_id    TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
             )"""
         )
         conn.commit()
@@ -321,6 +347,259 @@ class WaveStateMachine:
         conn.close()
         return rows
 
+    # ─── Decision Parking Lot (non-blocking 3 AM escalation queue) ──────────
+
+    def park_decision(
+        self,
+        wave_id: str,
+        question: str,
+        default_taken: str,
+        impact: str = "",
+        export_path: Optional[Path] = None,
+    ) -> int:
+        now_iso = dt.datetime.now().astimezone().isoformat()
+        conn = self._connect()
+        cur = conn.execute(
+            """INSERT INTO decisions(wave_id, question, default_taken, impact, status, created_at)
+               VALUES (?, ?, ?, ?, 'OPEN', ?)""",
+            (wave_id, question, default_taken, impact, now_iso),
+        )
+        decision_id = int(cur.lastrowid)
+        conn.commit()
+        conn.close()
+        if export_path is not None:
+            self.export_decision_parking_lot(export_path)
+        return decision_id
+
+    def list_open_decisions(self) -> list[dict]:
+        conn = self._connect()
+        rows = conn.execute(
+            """SELECT decision_id, wave_id, question, default_taken, impact, status, created_at
+               FROM decisions WHERE status='OPEN' ORDER BY decision_id ASC"""
+        ).fetchall()
+        conn.close()
+        return [
+            {
+                "decision_id": r[0],
+                "wave_id": r[1],
+                "question": r[2],
+                "default_taken": r[3],
+                "impact": r[4],
+                "status": r[5],
+                "created_at": r[6],
+            }
+            for r in rows
+        ]
+
+    def resolve_decision(self, decision_id: int, resolution_note: str = "") -> None:
+        conn = self._connect()
+        conn.execute(
+            "UPDATE decisions SET status='RESOLVED', resolution=? WHERE decision_id=?",
+            (resolution_note, decision_id),
+        )
+        conn.commit()
+        conn.close()
+
+    def export_decision_parking_lot(self, out_path: Path) -> None:
+        items = self.list_open_decisions()
+        lines = [
+            "# Decision Parking Lot",
+            "",
+            f"**Open Decisions:** {len(items)}",
+            "",
+            "| ID | Wave | Question | Safe Default Taken | Impact | Created |",
+            "| ---: | :--- | :--- | :--- | :--- | :--- |",
+        ]
+        for it in items:
+            q = it["question"].replace("|", "\\|").replace("\n", " ")
+            d = it["default_taken"].replace("|", "\\|").replace("\n", " ")
+            imp = it["impact"].replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {it['decision_id']} | `{it['wave_id']}` | {q} | {d} | {imp} | {it['created_at'][:19]} |")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # ─── Atomic SQLite Fact Memory (race-free alternative to loose notes) ───
+
+    def remember_fact(self, topic: str, fact: str, wave_id: str = "") -> int:
+        now_iso = dt.datetime.now().astimezone().isoformat()
+        conn = self._connect()
+        cur = conn.execute(
+            "INSERT INTO facts(topic, fact, wave_id, created_at) VALUES (?, ?, ?, ?)",
+            (topic, fact, wave_id, now_iso),
+        )
+        fact_id = int(cur.lastrowid)
+        conn.commit()
+        conn.close()
+        return fact_id
+
+    def recall_facts(self, topic: Optional[str] = None) -> list[dict]:
+        conn = self._connect()
+        if topic:
+            rows = conn.execute(
+                "SELECT fact_id, topic, fact, wave_id, created_at FROM facts WHERE topic=? ORDER BY fact_id ASC",
+                (topic,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT fact_id, topic, fact, wave_id, created_at FROM facts ORDER BY topic ASC, fact_id ASC"
+            ).fetchall()
+        conn.close()
+        return [
+            {
+                "fact_id": r[0],
+                "topic": r[1],
+                "fact": r[2],
+                "wave_id": r[3],
+                "created_at": r[4],
+            }
+            for r in rows
+        ]
+
+    def render_facts_markdown(self) -> str:
+        facts = self.recall_facts()
+        lines = ["# Atomic Fact Memory", ""]
+        current_topic = None
+        for f in facts:
+            if f["topic"] != current_topic:
+                current_topic = f["topic"]
+                lines.append(f"## {current_topic}")
+            tag = f" (`{f['wave_id']}`)" if f["wave_id"] else ""
+            lines.append(f"- {f['fact']}{tag}")
+        return "\n".join(lines) + "\n"
+
+    def list_ratchets(self) -> dict[str, float]:
+        conn = self._connect()
+        rows = conn.execute(
+            "SELECT key, value FROM meta WHERE key LIKE 'ratchet:%' ORDER BY key ASC"
+        ).fetchall()
+        conn.close()
+        out: dict[str, float] = {}
+        for k, v in rows:
+            try:
+                out[k[len("ratchet:"):]] = float(v)
+            except ValueError:
+                continue
+        return out
+
+
+# ─── Quantitative monotonic metric ratchet ──────────────────────────────────
+
+class MetricRatchet:
+    """Enforces non-regression against the stored best value in SQLite meta."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.sm = WaveStateMachine(db_path)
+
+    def evaluate(
+        self,
+        metric_name: str,
+        value: float,
+        direction: str = "higher",
+        target: Optional[float] = None,
+        tolerance: float = 0.0,
+    ) -> tuple[bool, str]:
+        if direction not in ("higher", "lower"):
+            raise ValueError(f"direction must be 'higher' or 'lower', got {direction!r}")
+        key = f"ratchet:{metric_name}"
+        conn = self.sm._connect()
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        best = float(row[0]) if row is not None else None
+
+        if target is not None:
+            if direction == "higher" and value + tolerance < target:
+                conn.close()
+                return False, f"RATCHET FAIL {metric_name}: {value} < target {target}"
+            if direction == "lower" and value - tolerance > target:
+                conn.close()
+                return False, f"RATCHET FAIL {metric_name}: {value} > target {target}"
+
+        if best is not None:
+            if direction == "higher" and value + tolerance < best:
+                conn.close()
+                return False, f"RATCHET REGRESSION {metric_name}: {value} < best {best}"
+            if direction == "lower" and value - tolerance > best:
+                conn.close()
+                return False, f"RATCHET REGRESSION {metric_name}: {value} > best {best}"
+
+        improved = (
+            best is None
+            or (direction == "higher" and value > best)
+            or (direction == "lower" and value < best)
+        )
+        if improved:
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, repr(float(value))))
+            conn.commit()
+        conn.close()
+        prev_str = "none" if best is None else str(best)
+        return True, f"RATCHET PASS {metric_name}: {value} (prev_best={prev_str}, dir={direction})"
+
+
+# ─── Cross-model adversarial review gate ────────────────────────────────────
+
+def run_cross_model_review_gate(
+    wave_id: str,
+    handoff_path: Path,
+    reviewer_cmd: list[str],
+    diff_text: str = "",
+    timeout_sec: float = 180.0,
+) -> tuple[bool, str]:
+    """Run an independent critic CLI before DONE. Requires 'VERDICT: PASS'."""
+    handoff_text = handoff_path.read_text(encoding="utf-8", errors="replace")[:8000] if handoff_path.exists() else "(missing)"
+    prompt = (
+        f"You are an independent read-only adversarial reviewer for wave {wave_id}.\n"
+        f"Verify claims are backed by evidence, no gates were weakened, and no shortcuts exist.\n"
+        f"End with exactly one line: 'VERDICT: PASS' or 'VERDICT: REJECT <reason>'.\n\n"
+        f"## HANDOFF ({handoff_path.name})\n{handoff_text}\n"
+    )
+    if diff_text:
+        prompt += f"\n## DIFF EXCERPT\n{diff_text[:8000]}\n"
+    try:
+        proc = subprocess.run(
+            list(reviewer_cmd) + [prompt],
+            capture_output=True, text=True, timeout=timeout_sec,
+            stdin=subprocess.DEVNULL, start_new_session=True, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"Cross-model reviewer timed out after {timeout_sec:.0f}s"
+    except Exception as exc:
+        return False, f"Cross-model reviewer failed to launch: {exc}"
+
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if re.search(r"VERDICT:\s*PASS\b", out, re.IGNORECASE):
+        return True, "Cross-model review VERDICT: PASS"
+    m = re.search(r"VERDICT:\s*REJECT[^\n]*", out, re.IGNORECASE)
+    detail = m.group(0) if m else (out.splitlines()[-1][:160] if out else f"rc={proc.returncode}")
+    return False, f"Cross-model review rejected: {detail}"
+
+
+# ─── Live ASCII Dashboard ───────────────────────────────────────────────────
+
+def render_dashboard(sm: WaveStateMachine, work_dir: Optional[Path] = None) -> str:
+    rows = sm.status_summary()
+    total = len(rows)
+    counts: dict[str, int] = {}
+    for _, _, status, _, _ in rows:
+        counts[status] = counts.get(status, 0) + 1
+    done = counts.get("DONE", 0)
+    bar_w = 24
+    filled = int(round(bar_w * done / total)) if total else 0
+    bar = "#" * filled + "-" * (bar_w - filled)
+    lines = [
+        f"=== Autonomous Wave Loop Dashboard ({done}/{total} DONE) ===",
+        f"[{bar}] {((done / total * 100.0) if total else 0.0):.1f}%",
+        "Statuses: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) if counts else "Statuses: (empty)",
+        f"Open Parked Decisions: {len(sm.list_open_decisions())} | Atomic Facts: {len(sm.recall_facts())}",
+    ]
+    ratchets = sm.list_ratchets()
+    if ratchets:
+        lines.append("Ratchets: " + ", ".join(f"{k}={v}" for k, v in sorted(ratchets.items())))
+    if work_dir is not None:
+        lines.append(f"Work Dir: {work_dir}")
+    lines.append("")
+    for order, wid, status, attempts, note in rows:
+        lines.append(f"  {order:>2}. {wid:<12} {status:<11} att={attempts}  {(note or '')[:60]}")
+    return "\n".join(lines) + "\n"
+
 
 # ─── Non-LLM contract verification ─────────────────────────────────────────
 
@@ -413,10 +692,36 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--init-only", action="store_true", help="Seed waves and exit")
     parser.add_argument("--status", action="store_true", help="Print wave statuses and exit")
+    parser.add_argument("--dashboard", action="store_true", help="Print live ASCII dashboard and exit")
+    parser.add_argument("--remember", nargs=2, metavar=("TOPIC", "FACT"), help="Store an atomic fact in SQLite")
+    parser.add_argument("--wave", default="", help="Optional wave_id tag for --remember")
+    parser.add_argument("--recall", nargs="?", const="", metavar="TOPIC", help="Recall atomic facts from SQLite")
+    parser.add_argument("--park-decision", nargs=3, metavar=("WAVE_ID", "QUESTION", "DEFAULT_TAKEN"), help="Park a non-blocking decision")
     args = parser.parse_args()
 
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     sm = WaveStateMachine(DB_PATH)
+
+    if args.remember:
+        fid = sm.remember_fact(args.remember[0], args.remember[1], wave_id=args.wave)
+        print(f"stored fact #{fid} under topic '{args.remember[0]}'")
+        return 0
+
+    if args.recall is not None:
+        topic = args.recall or None
+        for f in sm.recall_facts(topic):
+            print(f"[{f['fact_id']}] ({f['topic']}) {f['fact']}")
+        return 0
+
+    if args.park_decision:
+        did = sm.park_decision(
+            args.park_decision[0],
+            args.park_decision[1],
+            args.park_decision[2],
+            export_path=WORK_DIR / "DECISION_PARKING_LOT.md",
+        )
+        print(f"parked decision #{did} -> {WORK_DIR / 'DECISION_PARKING_LOT.md'}")
+        return 0
 
     if WAVES:
         sm.upsert_waves(WAVES)
@@ -426,6 +731,10 @@ def main() -> int:
 
     if args.init_only:
         log("Waves seeded. Exiting (--init-only).")
+        return 0
+
+    if args.dashboard:
+        print(render_dashboard(sm, WORK_DIR), end="")
         return 0
 
     if args.status:
@@ -497,6 +806,14 @@ def main() -> int:
             sm.mark_failed(wave_id, attempts, rc, engine, note) if status == "FAILED" else sm.mark_retry(wave_id, attempts, rc, engine, note)
         elif rc == 0:
             ok, vnote = verify_wave_contract(wave_id, WORK_DIR)
+            if ok and PROVIDERS_REVIEWER:
+                rev_ok, rev_note = run_cross_model_review_gate(
+                    wave_id,
+                    WORK_DIR / f"HANDOFF_{wave_id}.md",
+                    PROVIDERS_REVIEWER[0]["cmd"],
+                )
+                ok = rev_ok
+                vnote = f"{vnote}; {rev_note}"
             if ok:
                 sm.mark_done(wave_id, engine, f"{vnote} ({elapsed:.1f}m)")
                 log(f"[{wave_id}] DONE — {vnote} in {elapsed:.1f}m")

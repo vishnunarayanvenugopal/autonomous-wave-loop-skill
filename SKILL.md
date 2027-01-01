@@ -148,6 +148,19 @@ been completed and what to do next so you never repeat already-done work.
 - **Deterministic optimizer pre-flight:** Injects live health facts into the
   30-min optimizer and allows non-weakening hints on `PENDING` and `RETRY` rows.
 
+**Ecosystem-inspired primitives (v1.2.0):**
+- **Zero-LLM 90 s spin-loop breaker:** `detect_deterministic_spin_loop()` halts
+  4× identical consecutive tool calls at $0 LLM cost on the 90 s poll tick.
+- **Decision Parking Lot:** Non-blocking SQLite `decisions` table +
+  `DECISION_PARKING_LOT.md` export surfaced automatically by `preinvocation_hook.py`.
+- **Atomic SQLite Fact Memory:** `remember_fact()` / `recall_facts()` (`--remember`
+  / `--recall`) eliminate markdown write races across workers & optimizer runs.
+- **Quantitative Metric Ratchet:** `MetricRatchet.evaluate()` blocks regressions
+  against the stored best value in `meta` (`ratchet:<name>`) for `higher`/`lower` KPIs.
+- **Optional Cross-Model Review Gate & Dashboard:** `PROVIDERS_REVIEWER` requires
+  `VERDICT: PASS` before `DONE`; `python3 scripts/supervisor.py --dashboard`
+  prints progress bars, ratchets, parked decisions, and fact counts.
+
 **Handoff rule:**
 Every wave must write a handoff file (`HANDOFF_<WAVE_ID>.md`) that the next
 wave reads. This file is checked by the supervisor's non-LLM contract verifier.

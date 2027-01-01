@@ -55,6 +55,13 @@ def wave_summary() -> str:
             "WHERE status IN ('PENDING','RETRY') "
             "ORDER BY wave_order ASC, rowid ASC LIMIT 1"
         ).fetchone()
+        open_decisions = 0
+        try:
+            open_decisions = conn.execute(
+                "SELECT COUNT(*) FROM decisions WHERE status='OPEN'"
+            ).fetchone()[0]
+        except Exception:
+            open_decisions = 0
         conn.close()
     except Exception as exc:
         return f"[Autonomous Wave Loop] DB unavailable ({exc}). Run: bash {ENSURE_SCRIPT}"
@@ -88,6 +95,8 @@ def wave_summary() -> str:
         f"  Telemetry: {telemetry}/TIME_BREAKDOWN_LIVE.md | OBSERVER_LIVE_STATUS.md | OPTIMIZER_LOG.md",
         f"  Cache: {telemetry}/SHARED_FAST_CONTEXT_CACHE.md",
     ]
+    if open_decisions > 0:
+        lines.append(f"  Parked Decisions: {open_decisions} OPEN (see {telemetry}/DECISION_PARKING_LOT.md)")
     if SOP_FILE.exists():
         lines.append(f"  SOP: {SOP_FILE}")
     return "\n".join(lines)

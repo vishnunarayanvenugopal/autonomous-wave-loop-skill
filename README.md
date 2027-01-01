@@ -159,6 +159,18 @@ to pending waves to reduce that bucket in future waves.
 - **Deterministic optimizer pre-flight**: Injects live host/auth/network facts
   into the 30-min optimizer and applies chunked `<= 300s` speedup hints to both
   `PENDING` and `RETRY` waves.
+- **Zero-LLM 90 s spin-loop breaker (`v1.2.0`)**: Detects 4× identical
+  consecutive tool calls immediately at $0 LLM cost instead of waiting for the
+  8-minute LLM observer check-in.
+- **Decision Parking Lot & Atomic Fact Memory (`v1.2.0`)**: SQLite-backed
+  `decisions` (`DECISION_PARKING_LOT.md`, surfaced in `preinvocation_hook.py`)
+  and `facts` (`--remember` / `--recall`) tables prevent 3 AM deadlocks and
+  concurrent markdown write races.
+- **Quantitative Metric Ratchet (`v1.2.0`)**: `MetricRatchet` blocks regressions
+  against stored high/low-water marks in SQLite (`meta`).
+- **Cross-Model Review Gate & CLI Dashboard (`v1.2.0`)**: Optional independent
+  critic CLI (`PROVIDERS_REVIEWER`) requiring `VERDICT: PASS` before `DONE`,
+  plus `supervisor.py --dashboard`.
 - **SIGHUP immunity**: Supervisor and observer set `signal.SIG_IGN` for SIGHUP
   and spawn worker subprocesses with `start_new_session=True` to survive PTY
   teardown.
