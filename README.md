@@ -1,8 +1,54 @@
-# autonomous-wave-loop-skill
+# Autonomous Wave Loop — Overnight Autonomous Coding Agent Supervisor
+
+[![Tests: 106 passing](https://img.shields.io/badge/tests-106%20passing-brightgreen)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](#license)
+[![Python 3.9+ stdlib-only](https://img.shields.io/badge/python-3.9%2B%20stdlib--only-informational)](#)
+[![State: SQLite WAL](https://img.shields.io/badge/state-SQLite%20WAL-orange)](#)
+[![Platform: macOS · Linux](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-lightgrey)](#)
+
+> **Run Claude Code, Codex CLI, or OpenCode unattended for hours** — a
+> production-grade watchdog kicker and overnight agent scheduler that survives
+> context compaction, PTY teardown, machine sleep, and provider quota limits.
 
 A production-grade scaffold for running **multi-hour and overnight autonomous
-agent loops** that survive context compaction, PTY teardown, machine sleep,
-and provider quota limits.
+agent loops** using a durable SQLite wave state machine, self-healing OS
+timers, SHA-256 tamper-locked verification gates, multi-provider quota
+failover, and a 90-second observer/kicker daemon.
+
+---
+
+## TL;DR
+
+| | |
+|:---|:---|
+| **Problem** | Autonomous coding agent loops die from context compaction, PTY teardown, machine sleep, or quota limits after 15–30 minutes |
+| **Solution** | SQLite-backed supervisor that chains agent runs into durable "waves," revives daemons every 300 s, and kills/restarts processes only when safe |
+| **Result** | **4.1× faster** overnight loops in production; 11 of 12 waves completed with 34 artifacts merged in a real run |
+| **Provider support** | Claude Code, Codex CLI, OpenCode, or any provider reachable via a shell command |
+| **Dependencies** | Python 3.9+ stdlib only — no `pip install` required |
+
+---
+
+## 60-Second Quickstart
+
+```bash
+# 1. Copy the scaffold into your project
+cp -r autonomous-wave-loop-skill ~/my-project/.wave-loop
+
+# 2. Customize
+cp config.example.yaml config.yaml
+# Set: work_dir, provider commands, wave definitions
+
+# 3. Seed waves into SQLite
+python3 scripts/supervisor.py --init-only
+
+# 4. Start (sleep inhibition applied automatically)
+bash scripts/ensure_daemons.sh
+
+# 5. Monitor
+tail -f ~/.autonomous-loop/logs/supervisor.log
+python3 scripts/supervisor.py --dashboard
+```
 
 ---
 
@@ -60,6 +106,22 @@ flowchart TD
 
 ---
 
+## CLI Reference
+
+### `scripts/supervisor.py`
+
+| Flag | Description |
+|:---|:---|
+| `--init-only` | Seed waves into SQLite and exit |
+| `--status` | Print current wave statuses and exit |
+| `--dashboard` | Print live ASCII dashboard: progress bars, ratchets, parked decisions, fact counts |
+| `--remember TOPIC FACT` | Store an atomic fact in SQLite (`facts` table) |
+| `--recall [TOPIC]` | Recall stored facts; omit `TOPIC` to list all topics |
+| `--wave WAVE_ID` | Tag a `--remember` fact with a specific wave ID |
+| `--park-decision WAVE_ID QUESTION DEFAULT_TAKEN` | Park a non-blocking decision for async review |
+
+---
+
 ## Benchmark: Real Overnight Results (Anonymized)
 
 These numbers come from a real production overnight run using this scaffold.
@@ -85,32 +147,28 @@ and completed-work summaries directly into each wave's opening context.
 
 ---
 
-## Quickstart
+## Comparison Matrix
 
-```bash
-# 1. Clone / copy the skill into your project
-cp -r autonomous-wave-loop-skill ~/my-project/.wave-loop
+Feature comparison versus common autonomous agent loop alternatives.
+Comparison is approximate; verify against each project's latest documentation.
 
-# 2. Customize configuration
-cp config.example.yaml config.yaml
-# Edit config.yaml: provider commands, work_dir, wave definitions
+| Feature | **autonomous-wave-loop** | ralph | continuous-claude | nightshift | gastown/beads | autoresearch |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Durable SQLite wave state | ✅ | ❌ | ❌ | ~ | ~ | ❌ |
+| OS-level 300 s self-heal timer | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| SHA-256 tamper-locked gates | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Multi-provider failover + cooldowns | ✅ | ❌ | ❌ | ~ | ❌ | ❌ |
+| Observer/kicker daemon (90 s poll) | ✅ | ❌ | ❌ | ~ | ❌ | ❌ |
+| Sleep inhibition (caffeinate/systemd-inhibit) | ✅ | ❌ | ~ | ~ | ❌ | ❌ |
+| 6-bucket time profiler | ✅ | ❌ | ❌ | ❌ | ❌ | ~ |
+| PreInvocation context injection | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Spin-loop detection at $0 LLM cost | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Decision parking lot (SQLite) | ✅ | ❌ | ❌ | ❌ | ~ | ❌ |
+| Metric ratchet (non-regression) | ✅ | ❌ | ❌ | ❌ | ❌ | ~ |
+| stdlib-only (no pip install) | ✅ | ~ | ✅ | ~ | ~ | ❌ |
+| Provider-agnostic (any shell CLI) | ✅ | ~ | ~ | ~ | ~ | ❌ |
 
-# 3. Add wave definitions to scripts/supervisor.py (WAVES constant)
-#    or seed them programmatically via WaveStateMachine.add_wave()
-
-# 4. Install OS self-heal timer
-#    macOS — fill in paths in template, then:
-launchctl load ~/Library/LaunchAgents/com.autonomous-wave-loop.ensure.plist
-#    Linux:
-systemctl --user enable autonomous-wave-loop-ensure.service
-
-# 5. Start (script picks caffeinate on macOS, systemd-inhibit on Linux)
-bash scripts/ensure_daemons.sh
-
-# 6. Monitor
-tail -f ~/.autonomous-loop/logs/supervisor.log
-tail -f ~/.autonomous-loop/logs/observer.log
-```
+> ✅ documented · ~ partial/varies · ❌ not documented
 
 ---
 
@@ -176,6 +234,91 @@ to pending waves to reduce that bucket in future waves.
   teardown.
 - **Sleep prevention**: Daemons run under `caffeinate -dims` (macOS) or
   `systemd-inhibit` (Linux) to prevent the OS from sleeping mid-wave.
+
+---
+
+## Full Quickstart
+
+```bash
+# 1. Clone / copy the skill into your project
+cp -r autonomous-wave-loop-skill ~/my-project/.wave-loop
+
+# 2. Customize configuration
+cp config.example.yaml config.yaml
+# Edit config.yaml: provider commands, work_dir, wave definitions
+
+# 3. Add wave definitions to scripts/supervisor.py (WAVES constant)
+#    or seed them programmatically via WaveStateMachine.add_wave()
+
+# 4. Install OS self-heal timer
+#    macOS — fill in paths in template, then:
+launchctl load ~/Library/LaunchAgents/com.autonomous-wave-loop.ensure.plist
+#    Linux:
+systemctl --user enable autonomous-wave-loop-ensure.service
+
+# 5. Start (script picks caffeinate on macOS, systemd-inhibit on Linux)
+bash scripts/ensure_daemons.sh
+
+# 6. Monitor
+tail -f ~/.autonomous-loop/logs/supervisor.log
+tail -f ~/.autonomous-loop/logs/observer.log
+```
+
+---
+
+## FAQ
+
+**Q: How is this different from just running `claude code` in a shell loop?**
+
+A shell loop has no durable state — if the process dies or the machine sleeps,
+you lose all context about which tasks are done, retried, or failed. This
+scaffold keeps every wave state in SQLite, revives daemons via a launchd/systemd
+timer every 300 s, writes observer checkpoints before slice timeouts, and
+prevents accidental process kills with a surgical safe-to-kill list.
+
+**Q: What exactly is a "wave"?**
+
+A wave is one unit of autonomous agent work: a prompt, a worker command, a
+timeout budget, and pass/fail gate criteria. Waves run sequentially in
+`wave_order` from a SQLite queue. Failed waves retry up to `max_attempts` times;
+healthy timeouts (`rc=124`) get up to 2 continuation slices.
+
+**Q: What do the exit codes rc=124, rc=98, and rc=99 mean?**
+
+| Code | Meaning | Observer action |
+|:---|:---|:---|
+| `rc=124` | Native Python timeout (healthy, wave was alive) | Rescue up to 2× with a continuation slice |
+| `rc=98` | Non-LLM gate contract verification failed | Never rescued — must meet acceptance criteria |
+| `rc=99` | SHA-256 tamper detected on a locked file | Never rescued — gate file reverted via `git checkout` |
+
+**Q: Does this work with providers other than Claude Code?**
+
+Yes. Any provider reachable via a shell command works: Codex CLI, OpenCode, or
+a custom wrapper. Set `providers.worker` in `config.yaml` to your command. The
+provider router handles failover between any ordered list of commands.
+
+**Q: Does this work on Linux as well as macOS?**
+
+Yes. On macOS it uses `caffeinate -dims` for sleep inhibition and launchd for
+the self-heal timer. On Linux it uses `systemd-inhibit` and a systemd timer
+unit. Templates for both are in `templates/`.
+
+**Q: Can I run the tests locally?**
+
+```bash
+python3 -m unittest discover -s tests -q
+# Runs 106 tests; expected output: OK
+```
+
+No external dependencies. All tests use stdlib only.
+
+**Q: What is the Decision Parking Lot?**
+
+When a wave hits a blocking decision at 3 AM (e.g., "should I delete this
+table?"), it parks the question in the SQLite `decisions` table with a safe
+default taken, and continues. The parked decision appears in every subsequent
+session via the PreInvocation hook so a human can review and resolve it without
+blocking the overnight run.
 
 ---
 

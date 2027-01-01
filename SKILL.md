@@ -1,23 +1,89 @@
 ---
 name: autonomous-wave-loop
+version: v1.2.0
 description: >
-  Orchestrates multi-hour, overnight, or iterative agent loops using a
-  durable SQLite wave state machine with observer/kicker daemons, a 30-minute
-  read-only optimizer, SHA-256 tamper-locked verification gates, provider
-  failover routing, and OS-level self-healing so long-running agentic work
-  survives context compaction, PTY teardown, and machine sleep.
+  Orchestrates multi-hour, overnight, or iterative autonomous coding agent
+  loops using a durable SQLite wave state machine with observer/kicker daemons,
+  a 30-minute read-only optimizer, SHA-256 tamper-locked verification gates,
+  multi-provider quota failover routing, and OS-level self-healing so
+  long-running agentic work survives context compaction, PTY teardown, and
+  machine sleep. Works with Claude Code, Codex CLI, OpenCode, or any
+  provider reachable via a shell command.
 
   Trigger this skill whenever the conversation involves:
   - Overnight or multi-hour autonomous agent runs
+  - Autonomous coding agent loop that needs a watchdog or kicker
   - Wave queues with sequential or conditional task ordering
   - Observer/kicker patterns for monitoring a running agentic worker
   - Provider failover or quota-aware CLI switching during long jobs
   - Self-healing daemons that must survive sleep, reboots, and session loss
   - Shared fast context caches to eliminate repetitive LLM codebase exploration
+  - SHA-256 tamper-locked verification gates for anti-shortcut enforcement
   - Adversarial critic passes to verify gate integrity after a run completes
+  - Spin-loop detection or stuck-process kicking in an agent pipeline
+  - Decision parking lot for non-blocking 3 AM autonomous decisions
+  - Metric ratchet for non-regression enforcement across agent waves
+  - SQLite wave state machine for durable agent task queue management
+  - Alternative to ralph, continuous-claude, nightshift, beads, or autoresearch
+    when production robustness and tamper-proofing are required
 ---
 
 # Autonomous Wave Loop — Operator & Agent Protocol
+
+## Capability Index (Machine-Scannable)
+
+**Skill name:** `autonomous-wave-loop`  
+**Version:** v1.2.0  
+**Language:** Python 3.9+ (stdlib only — no pip install required)  
+**State store:** SQLite (WAL mode, crash-safe)  
+**Platforms:** macOS (launchd + caffeinate) · Linux (systemd + systemd-inhibit)
+
+### What this skill provides
+
+| Capability | Implementation | Key constant / flag |
+|:---|:---|:---|
+| Multi-wave SQLite state machine | `WaveStateMachine` in `scripts/supervisor.py` | `PENDING→RUNNING→DONE/RETRY/FAILED` |
+| Stuck-process detection & kicking | `scripts/observer_kicker.py` | 90 s poll · 240 s child kill · 420 s freeze kick |
+| 8-minute LLM observer check-in | `run_observer_agent()` | Returns `CONTINUE/CHECKPOINT/KICK/ESCALATE` |
+| SHA-256 tamper-locked gates | `check_gate_tamper()` | `rc=99` on tamper → revert via `git checkout` |
+| Multi-provider failover | `scripts/provider_router.py` | SQLite cooldowns · exponential backoff with jitter |
+| OS self-heal timer | `scripts/ensure_daemons.sh` | launchd/systemd 300 s interval |
+| 6-bucket time profiler | `generate_time_breakdown()` | JSONL transcript → markdown attribution |
+| 30-min read-only optimizer | `spawn_optimizer()` | Non-blocking single-flight spawn |
+| Healthy timeout auto-rescue | `rescue_healthy_timeouts()` | `rc=124` → up to 2 continuation slices |
+| Decision parking lot | `park_decision()` | SQLite `decisions` + `DECISION_PARKING_LOT.md` |
+| Atomic fact memory | `remember_fact()` / `recall_facts()` | SQLite `facts` table |
+| Metric ratchet | `MetricRatchet.evaluate()` | `higher`/`lower` KPI non-regression |
+| Cross-model review gate | `run_cross_model_review_gate()` | Requires `VERDICT: PASS` before `DONE` |
+| Live ASCII dashboard | `render_dashboard()` | `--dashboard` flag |
+| Zero-LLM spin-loop breaker | `detect_deterministic_spin_loop()` | 4× identical tool calls → kick at $0 LLM cost |
+| PreInvocation context injection | `scripts/preinvocation_hook.py` | SessionStart / PreInvocation(invocationNum==0) |
+
+### CLI reference (`python3 scripts/supervisor.py`)
+
+| Flag | Description |
+|:---|:---|
+| `--init-only` | Seed waves into SQLite and exit |
+| `--status` | Print current wave statuses and exit |
+| `--dashboard` | Print live ASCII dashboard: progress bars, ratchets, parked decisions, fact counts |
+| `--remember TOPIC FACT` | Store an atomic fact in the SQLite `facts` table |
+| `--recall [TOPIC]` | Recall stored facts; omit `TOPIC` to list all |
+| `--wave WAVE_ID` | Tag a `--remember` fact with a specific wave ID |
+| `--park-decision WAVE_ID QUESTION DEFAULT_TAKEN` | Park a non-blocking decision for async review |
+
+### Key file paths (runtime)
+
+| File | Purpose |
+|:---|:---|
+| `~/.autonomous-loop/queue.db` | SQLite database — all wave state, cooldowns, facts, decisions |
+| `~/.autonomous-loop/logs/supervisor.log` | Supervisor daemon log |
+| `~/.autonomous-loop/logs/observer.log` | Observer/kicker daemon log |
+| `SHARED_FAST_CONTEXT_CACHE.md` | Enriched context cache written by the 30-min optimizer |
+| `OBSERVER_CHECKPOINT_<WAVE_ID>.md` | Per-wave checkpoint written before slice timeouts |
+| `HANDOFF_<WAVE_ID>.md` | Wave handoff file (required by contract verifier) |
+| `DECISION_PARKING_LOT.md` | Exported parked decisions (injected by PreInvocation hook) |
+
+---
 
 ## Overview
 

@@ -1,0 +1,49 @@
+# autonomous-wave-loop-skill
+
+> Production-grade scaffold for running **multi-hour and overnight autonomous
+> coding agent loops** (Claude Code, Codex CLI, OpenCode, or any provider
+> reachable via a shell command) that survive context compaction, PTY teardown,
+> machine sleep, and provider quota limits.
+
+## Summary
+
+autonomous-wave-loop-skill chains agent runs into durable "waves" backed by a
+SQLite state machine (PENDING → RUNNING → DONE / RETRY / FAILED). Four daemons
+collaborate: a Supervisor (wave runner + gate verifier), an Observer/Kicker (90 s
+poll, 240 s child kill, 420 s freeze kick, 8-min LLM check-in), a 30-minute
+read-only Optimizer (enriches the Shared Fast Context Cache), and an Adversarial
+Critic (independent gate audit). A launchd/systemd timer calls `ensure_daemons.sh`
+every 300 s to resurrect any crashed daemon. Measured 4.1× speedup in production
+(93.2 min → 22.9 min avg wave time, 11/12 waves completed, 34 artifacts merged).
+
+## Key Invariants
+
+- All state is stored in SQLite (WAL mode); no external services required.
+- SHA-256 hashes of locked files are checked before every wave; any modification
+  triggers `rc=99` (revert via `git checkout`) — never rescued by the observer.
+- `rc=124` (healthy timeout) is rescued up to 2× with observer checkpoints;
+  `rc=98` (gate fail) and `rc=99` (tamper) are never rescued.
+- Only safe-to-kill network commands (`curl`, `port-forward`, `netcat`) are
+  killed by the observer; `go test`, `pytest`, `docker build`, `gh run watch`
+  and other build/CI commands are never killed.
+- Observer enforces a 180 s startup grace window and a stale-transcript fence
+  (40-line JSONL header scan) to prevent false `rc=143` kicks.
+- Zero-LLM spin-loop detection catches 4× identical consecutive tool calls at
+  $0 cost on the 90 s poll tick.
+- Python 3.9+ stdlib only — no `pip install` required.
+
+## Source Files
+
+- [README.md](README.md): Overview, architecture diagram, benchmark (4.1× speedup), comparison matrix vs alternatives, CLI reference, FAQ.
+- [SKILL.md](SKILL.md): Operator & agent protocol; capability index; CLI flags; key file paths; operator setup and runtime monitoring; agent anti-shortcut and efficiency rules.
+- [config.example.yaml](config.example.yaml): All configurable parameters with defaults — work_dir, provider chains, timeouts, gate file list, time-bucket patterns.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Deep-dive into each subsystem — SQLite wave state machine schema, observer daemon logic, SHA-256 gate implementation, OS-level persistence, provider failover, lessons from live overnight runs.
+- [docs/PROVIDER_FAILOVER.md](docs/PROVIDER_FAILOVER.md): Failure classification matrix (11 conditions), per-role provider chains, cooldown schema, exponential backoff formula, silent mtime-stall detection, plan-limit reset parsing.
+- [scripts/supervisor.py](scripts/supervisor.py): Wave supervisor — `WaveStateMachine`, `MetricRatchet`, `run_cross_model_review_gate()`, `render_dashboard()`, CLI entry point with 7 flags.
+- [scripts/observer_kicker.py](scripts/observer_kicker.py): Observer/kicker daemon — 6-bucket JSONL profiler, surgical child killer, stale-transcript fence, spin-loop detector, `rescue_healthy_timeouts()`, 30-min optimizer spawn.
+- [scripts/provider_router.py](scripts/provider_router.py): Provider failover router — `classify_failure()`, `ProviderCooldownStore`, `select_provider()`, `run_with_failover()`, mtime-stall background thread.
+- [scripts/preinvocation_hook.py](scripts/preinvocation_hook.py): PreInvocation hook — injects live wave progress, daemon PIDs, parked decisions, and telemetry paths into every new or compacted session.
+- [scripts/ensure_daemons.sh](scripts/ensure_daemons.sh): Idempotent daemon launcher — detects sleep inhibitor (caffeinate on macOS, systemd-inhibit on Linux), starts missing daemons, prints status.
+- [templates/launchd.plist.template](templates/launchd.plist.template): macOS LaunchAgent template for 300 s self-heal timer.
+- [templates/systemd.service.template](templates/systemd.service.template): Linux systemd service + timer unit templates for 300 s self-heal.
+- [tests/test_skill_core.py](tests/test_skill_core.py): 106 tests across 12 suites — failure classification, cooldown store, wave state machine, gate tamper detection, surgical child killer, time-bucket profiler, healthy timeout rescue, sanitization, backoff, operational hardening (v1.1.0), ecosystem primitives (v1.2.0).
