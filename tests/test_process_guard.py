@@ -321,5 +321,137 @@ class TestParseEtime(unittest.TestCase):
         self.assertEqual(pg._parse_etime("00:00"), 0.0)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. TestSanitization — fork-bomb breaker + headless-only browser reaper
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestSanitization(unittest.TestCase):
+    """Verify that safety guards never leak into /Applications/ or /System/
+    and that the fork-bomb circuit breaker fires correctly."""
+
+    # ── is_immune_path ────────────────────────────────────────────────────────
+
+    def test_applications_is_immune(self):
+        self.assertTrue(pg.is_immune_path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"))
+
+    def test_system_is_immune(self):
+        self.assertTrue(pg.is_immune_path("/System/Library/CoreServices/launchd"))
+
+    def test_claude_app_is_immune(self):
+        self.assertTrue(pg.is_immune_path("/Applications/Claude.app/Contents/MacOS/Claude"))
+
+    def test_playwright_binary_not_immune(self):
+        self.assertFalse(pg.is_immune_path(
+            "/opt/pw-cache/playwright/driver/ms-playwright/chromium-1234/chromium --headless"
+        ))
+
+    def test_tmp_chromium_not_immune(self):
+        self.assertFalse(pg.is_immune_path("/tmp/pw-chromium/chromium --headless=new"))
+
+    # ── kill_orphaned_browsers — headless-only filter ─────────────────────────
+
+    def _make_ps_line(self, pid, ppid, etime, cmd):
+        return f"  {pid}     {ppid} {etime} {cmd}"
+
+    def _mock_ps_output(self, lines):
+        header = "  PID  PPID ELAPSED COMMAND"
+        return header + "\n" + "\n".join(lines)
+
+    def test_skips_brave_browser(self):
+        """Brave Browser.app must NEVER be killed."""
+        brave_cmd = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+        ps_out = self._mock_ps_output([
+            self._make_ps_line(1234, 1, "25:00", brave_cmd),
+        ])
+        with patch("process_guard.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout=ps_out)
+            with patch("process_guard.os.kill") as mock_kill:
+                result = pg.kill_orphaned_browsers()
+        mock_kill.assert_not_called()
+        self.assertEqual(result, [])
+
+    def test_skips_claude_app(self):
+        """Claude.app must NEVER be killed."""
+        claude_cmd = "/Applications/Claude.app/Contents/MacOS/Claude"
+        ps_out = self._mock_ps_output([
+            self._make_ps_line(5678, 1, "30:00", claude_cmd),
+        ])
+        with patch("process_guard.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout=ps_out)
+            with patch("process_guard.os.kill") as mock_kill:
+                result = pg.kill_orphaned_browsers()
+        mock_kill.assert_not_called()
+        self.assertEqual(result, [])
+
+    def test_skips_chromium_without_headless(self):
+        """A chromium binary without --headless must not be killed."""
+        cmd = "/usr/local/bin/chromium --no-sandbox"
+        ps_out = self._mock_ps_output([
+            self._make_ps_line(9999, 1, "20:00", cmd),
+        ])
+        with patch("process_guard.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout=ps_out)
+            with patch("process_guard.os.kill") as mock_kill:
+                result = pg.kill_orphaned_browsers()
+        mock_kill.assert_not_called()
+        self.assertEqual(result, [])
+
+    def test_kills_ms_playwright_headless(self):
+        """A process with ms-playwright in path and PPID=1 older than 10m must be killed."""
+        cmd = "/tmp/pw-run/ms-playwright/chromium-1234/chrome-mac/chromium --headless=new"
+        ps_out = self._mock_ps_output([
+            self._make_ps_line(4242, 1, "15:00", cmd),
+        ])
+        with patch("process_guard.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout=ps_out)
+            with patch("process_guard.os.kill") as mock_kill:
+                result = pg.kill_orphaned_browsers()
+        mock_kill.assert_called_once_with(4242, signal.SIGKILL)
+        self.assertEqual(len(result), 1)
+
+    def test_skips_young_playwright_process(self):
+        """Headless Playwright under 10 min old must not be killed."""
+        cmd = "/tmp/pw/ms-playwright/chromium --headless"
+        ps_out = self._mock_ps_output([
+            self._make_ps_line(1111, 1, "05:00", cmd),
+        ])
+        with patch("process_guard.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout=ps_out)
+            with patch("process_guard.os.kill") as mock_kill:
+                result = pg.kill_orphaned_browsers()
+        mock_kill.assert_not_called()
+        self.assertEqual(result, [])
+
+    # ── fork_bomb_circuit_breaker ─────────────────────────────────────────────
+
+    def test_ok_when_below_limit(self):
+        with patch.object(pg, "get_python_proc_count", return_value=10):
+            ok, count = pg.fork_bomb_circuit_breaker(max_python_procs=25)
+        self.assertTrue(ok)
+        self.assertEqual(count, 10)
+
+    def test_blocks_when_at_limit(self):
+        with patch.object(pg, "get_python_proc_count", return_value=25):
+            ok, count = pg.fork_bomb_circuit_breaker(max_python_procs=25)
+        self.assertTrue(ok)  # at limit is still ok
+        self.assertEqual(count, 25)
+
+    def test_blocks_when_over_limit(self):
+        with patch.object(pg, "get_python_proc_count", return_value=26):
+            ok, count = pg.fork_bomb_circuit_breaker(max_python_procs=25)
+        self.assertFalse(ok)
+        self.assertEqual(count, 26)
+
+    def test_custom_limit(self):
+        with patch.object(pg, "get_python_proc_count", return_value=5):
+            ok, count = pg.fork_bomb_circuit_breaker(max_python_procs=3)
+        self.assertFalse(ok)
+
+    def test_get_python_proc_count_returns_int(self):
+        count = pg.get_python_proc_count()
+        self.assertIsInstance(count, int)
+        self.assertGreaterEqual(count, 0)  # returns a non-negative int; may be 0 in containers
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

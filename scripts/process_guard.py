@@ -173,17 +173,31 @@ def check_backpressure(
 
 # ─── Orphaned browser cleanup ────────────────────────────────────────────────
 
-BROWSER_PATTERNS = (
-    "chromium", "chrome", "playwright", "webkit",
-    "headless_shell", "chrome-crashpad",
-)
-
 ORPHAN_AGE_THRESHOLD_SEC = 600  # 10 minutes
+
+# Paths that are NEVER eligible for browser cleanup (installed apps, system)
+IMMUNE_PATH_PREFIXES = ("/Applications/", "/System/")
+
+# Maximum python processes before fork-bomb circuit breaker fires
+MAX_PYTHON_PROCS = 25
+
+# Patterns that identify guardian/supervisor processes — never killed by fork-bomb breaker
+GUARDIAN_PROC_PATTERNS = ("overnight_supervisor", "overnight_observer", "mac_oom_guardian")
+
+
+def is_immune_path(cmd: str) -> bool:
+    """Return True if cmd starts with a protected path prefix (/Applications/ or /System/)."""
+    return any(cmd.startswith(pfx) for pfx in IMMUNE_PATH_PREFIXES)
 
 
 def kill_orphaned_browsers() -> list[str]:
-    """Find and kill orphaned Chromium/chrome/playwright/webkit processes
+    """Find and kill ONLY orphaned HEADLESS Playwright/Chromium processes
     that have been running > 10 minutes and whose parent is init/launchd (PPID=1).
+
+    Safety rules (NEVER violate):
+    - Skip any process whose path starts with /Applications/ or /System/.
+    - Only targets headless Playwright: requires 'ms-playwright' in cmd,
+      OR ('chromium' in cmd AND '--headless' in cmd).
 
     Return list of killed process descriptions.
     """
@@ -213,7 +227,16 @@ def kill_orphaned_browsers() -> list[str]:
         cmd = parts[3]
         cmd_lower = cmd.lower()
 
-        if not any(pat in cmd_lower for pat in BROWSER_PATTERNS):
+        # NEVER kill installed apps or system processes
+        if is_immune_path(cmd):
+            continue
+
+        # Only headless Playwright targets — not any browser binary under /Applications/
+        is_headless_playwright = (
+            "ms-playwright" in cmd
+            or ("chromium" in cmd_lower and "--headless" in cmd)
+        )
+        if not is_headless_playwright:
             continue
 
         age_sec = _parse_etime(etime_str)
@@ -227,6 +250,43 @@ def kill_orphaned_browsers() -> list[str]:
             pass
 
     return killed
+
+
+def get_python_proc_count() -> int:
+    """Return the count of currently running python processes.
+
+    Uses 'pgrep -f python | wc -l' (avoids pgrep -c which is Linux-only).
+    Falls back to ps-based count on error.
+    """
+    try:
+        pgrep = subprocess.run(
+            ["pgrep", "-f", "python"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        lines = [l for l in pgrep.stdout.splitlines() if l.strip().isdigit()]
+        return len(lines)
+    except Exception:
+        pass
+    try:
+        ps = subprocess.run(
+            ["ps", "-eo", "pid,command"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        return sum(1 for l in ps.stdout.splitlines() if "python" in l.lower())
+    except Exception:
+        return 0
+
+
+def fork_bomb_circuit_breaker(
+    max_python_procs: int = MAX_PYTHON_PROCS,
+) -> tuple[bool, int]:
+    """Check whether the python process count exceeds max_python_procs.
+
+    Returns (ok_to_spawn, current_count).
+    ok_to_spawn=False means the caller must NOT spawn new processes.
+    """
+    count = get_python_proc_count()
+    return count <= max_python_procs, count
 
 
 def _parse_etime(s: str) -> float:
