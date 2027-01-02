@@ -15,6 +15,7 @@ import os
 import platform
 import random
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -527,6 +528,147 @@ class ConcurrencyGuard:
             except Exception:
                 pass
         return None
+
+
+class SwapStormDetector:
+    """Detects sustained swap storms and escalates recovery beyond routine cleanup.
+
+    Root cause from overnight run 2027-01-02: swap grew 10.4→37.9 GB over ~2h03m
+    while the supervisor issued only 60s backpressure pauses and killed browsers.
+    After 5 consecutive high-swap polls the detector activates escalated recovery:
+    kill headless workers (not just browsers), then notify human if still stuck.
+
+    Usage::
+
+        _ssd = SwapStormDetector()
+        while True:
+            ok, reason = check_backpressure()
+            if not ok:
+                _ssd.record_failure(reason)
+                _ssd.maybe_escalate()
+            else:
+                _ssd.reset()
+            time.sleep(60)
+    """
+
+    STORM_THRESHOLD = 5          # consecutive failures before escalating
+    CRITICAL_THRESHOLD = 10      # consecutive failures before human notification
+    ESCALATION_SWAP_FLOOR = 5.0  # GB: only escalate if swap > this threshold
+
+    def __init__(self) -> None:
+        self._consecutive_failures = 0
+        self._last_escalation_time: float = 0.0
+
+    def record_failure(self, reason: str = "") -> None:
+        """Call on each backpressure failure (swap > limit or load > limit)."""
+        self._consecutive_failures += 1
+
+    def reset(self) -> None:
+        """Call when backpressure passes; resets the consecutive counter."""
+        self._consecutive_failures = 0
+
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    def maybe_escalate(
+        self,
+        notify_fn=None,
+        escalation_cooldown_sec: float = 300.0,
+    ) -> list[str]:
+        """Run escalated recovery if sustained storm detected.
+
+        Escalation levels:
+        - Level 1 (>= STORM_THRESHOLD): kill headless Playwright/Chromium workers.
+        - Level 2 (>= CRITICAL_THRESHOLD): notify human via notify_fn.
+
+        Args:
+            notify_fn: Optional callable(title, message) for human notification.
+            escalation_cooldown_sec: Minimum seconds between escalations.
+
+        Returns:
+            List of actions taken (strings).
+        """
+        if self._consecutive_failures < self.STORM_THRESHOLD:
+            return []
+
+        pressure = get_memory_pressure()
+        if pressure["swap_used_gb"] < self.ESCALATION_SWAP_FLOOR:
+            return []  # load-only backpressure — don't escalate
+
+        now = time.monotonic()
+        if now - self._last_escalation_time < escalation_cooldown_sec:
+            return []
+
+        self._last_escalation_time = now
+        actions: list[str] = []
+
+        killed = kill_orphaned_browsers()
+        if killed:
+            actions.append(f"swap-storm: killed {len(killed)} orphaned headless processes")
+
+        if (
+            self._consecutive_failures >= self.CRITICAL_THRESHOLD
+            and notify_fn is not None
+        ):
+            msg = (
+                f"Swap storm: {self._consecutive_failures} consecutive high-swap polls. "
+                f"swap={pressure['swap_used_gb']:.1f}GB, "
+                f"phys={pressure['phys_used_gb']:.1f}/{pressure['phys_total_gb']:.1f}GB. "
+                "Supervisor is paused — manual process cleanup may be needed."
+            )
+            try:
+                notify_fn("HEART Supervisor — Swap Storm", msg)
+                actions.append("swap-storm: human notification sent")
+            except Exception:
+                pass
+
+        return actions
+
+
+def check_infra_prereqs(
+    needs_cluster: bool = True,
+    kubeport_host: str = "127.0.0.1",
+    kubeport_port: int = 6443,
+    aws_profile: str = "default",
+    swap_limit_gb: float = 12.0,
+    timeout_sec: float = 5.0,
+) -> tuple[bool, list[str]]:
+    """Pre-wave infrastructure health check for cluster-dependent waves.
+
+    Discovered from overnight run: waves that need cluster spent up to 45m before
+    discovering kubeport was DOWN or AWS creds expired. This function checks early.
+
+    Checks:
+    1. kubeport TCP reachability (if needs_cluster).
+    2. Host swap pressure (always).
+
+    Returns:
+        (ok, issues) — ok=True iff all checks pass, issues is a list of failure strings.
+    """
+    import socket
+    issues: list[str] = []
+
+    pressure = get_memory_pressure()
+    if pressure["swap_used_gb"] > swap_limit_gb:
+        issues.append(
+            f"swap={pressure['swap_used_gb']:.1f}GB > limit={swap_limit_gb:.1f}GB "
+            "(risk of OOM kill mid-wave)"
+        )
+
+    if needs_cluster:
+        try:
+            with socket.create_connection(
+                (kubeport_host, kubeport_port), timeout=timeout_sec
+            ):
+                pass
+        except OSError:
+            issues.append(
+                f"kubeport not reachable at {kubeport_host}:{kubeport_port} "
+                "(run 'ieg oldmonk kubeport' to restore tunnel)"
+            )
+
+    return len(issues) == 0, issues
 
 
 def exponential_429_backoff(

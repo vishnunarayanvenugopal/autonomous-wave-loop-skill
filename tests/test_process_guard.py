@@ -453,5 +453,189 @@ class TestSanitization(unittest.TestCase):
         self.assertGreaterEqual(count, 0)  # returns a non-negative int; may be 0 in containers
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 9. SwapStormDetector — sustained swap storm detection and escalated recovery
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestSwapStormDetector(unittest.TestCase):
+
+    def test_initial_state(self):
+        ssd = pg.SwapStormDetector()
+        self.assertEqual(ssd.consecutive_failures, 0)
+
+    def test_record_failure_increments(self):
+        ssd = pg.SwapStormDetector()
+        ssd.record_failure("swap=15.0GB")
+        ssd.record_failure("swap=16.0GB")
+        self.assertEqual(ssd.consecutive_failures, 2)
+
+    def test_reset_clears_counter(self):
+        ssd = pg.SwapStormDetector()
+        ssd.record_failure("swap=15.0GB")
+        ssd.record_failure("swap=16.0GB")
+        ssd.reset()
+        self.assertEqual(ssd.consecutive_failures, 0)
+
+    def test_no_escalation_below_threshold(self):
+        ssd = pg.SwapStormDetector()
+        for _ in range(ssd.STORM_THRESHOLD - 1):
+            ssd.record_failure("swap=15.0GB")
+        with patch.object(pg, "get_memory_pressure", return_value={
+            "swap_used_gb": 15.0, "phys_used_gb": 14.0,
+            "phys_total_gb": 16.0, "load_avg_1m": 20.0,
+        }):
+            actions = ssd.maybe_escalate()
+        self.assertEqual(actions, [])
+
+    def test_no_escalation_when_swap_below_floor(self):
+        ssd = pg.SwapStormDetector()
+        for _ in range(ssd.STORM_THRESHOLD + 2):
+            ssd.record_failure()
+        # Swap is below ESCALATION_SWAP_FLOOR → no escalation
+        with patch.object(pg, "get_memory_pressure", return_value={
+            "swap_used_gb": 2.0, "phys_used_gb": 12.0,
+            "phys_total_gb": 16.0, "load_avg_1m": 25.0,
+        }):
+            actions = ssd.maybe_escalate()
+        self.assertEqual(actions, [])
+
+    def test_escalation_at_storm_threshold_kills_browsers(self):
+        ssd = pg.SwapStormDetector()
+        for _ in range(ssd.STORM_THRESHOLD + 1):
+            ssd.record_failure()
+        with patch.object(pg, "get_memory_pressure", return_value={
+            "swap_used_gb": 20.0, "phys_used_gb": 15.0,
+            "phys_total_gb": 16.0, "load_avg_1m": 25.0,
+        }):
+            with patch.object(pg, "kill_orphaned_browsers", return_value=["browser1"]) as mock_kill:
+                actions = ssd.maybe_escalate()
+        mock_kill.assert_called_once()
+        self.assertTrue(any("killed" in a for a in actions))
+
+    def test_escalation_cooldown_prevents_double_escalation(self):
+        ssd = pg.SwapStormDetector()
+        for _ in range(ssd.STORM_THRESHOLD + 1):
+            ssd.record_failure()
+        with patch.object(pg, "get_memory_pressure", return_value={
+            "swap_used_gb": 20.0, "phys_used_gb": 15.0,
+            "phys_total_gb": 16.0, "load_avg_1m": 25.0,
+        }):
+            with patch.object(pg, "kill_orphaned_browsers", return_value=["b1"]):
+                actions1 = ssd.maybe_escalate(escalation_cooldown_sec=300.0)
+                actions2 = ssd.maybe_escalate(escalation_cooldown_sec=300.0)
+        self.assertTrue(len(actions1) > 0)
+        self.assertEqual(actions2, [])  # cooldown in effect
+
+    def test_critical_threshold_notifies_human(self):
+        ssd = pg.SwapStormDetector()
+        for _ in range(ssd.CRITICAL_THRESHOLD + 1):
+            ssd.record_failure()
+        notify_calls = []
+        def fake_notify(title, msg):
+            notify_calls.append((title, msg))
+        with patch.object(pg, "get_memory_pressure", return_value={
+            "swap_used_gb": 20.0, "phys_used_gb": 15.0,
+            "phys_total_gb": 16.0, "load_avg_1m": 25.0,
+        }):
+            with patch.object(pg, "kill_orphaned_browsers", return_value=[]):
+                actions = ssd.maybe_escalate(notify_fn=fake_notify, escalation_cooldown_sec=0.0)
+        self.assertEqual(len(notify_calls), 1)
+        self.assertIn("Swap Storm", notify_calls[0][0])
+        self.assertTrue(any("notification sent" in a for a in actions))
+
+    def test_critical_threshold_no_notify_fn(self):
+        """Should not raise even when no notify_fn is provided at critical level."""
+        ssd = pg.SwapStormDetector()
+        for _ in range(ssd.CRITICAL_THRESHOLD + 1):
+            ssd.record_failure()
+        with patch.object(pg, "get_memory_pressure", return_value={
+            "swap_used_gb": 20.0, "phys_used_gb": 15.0,
+            "phys_total_gb": 16.0, "load_avg_1m": 25.0,
+        }):
+            with patch.object(pg, "kill_orphaned_browsers", return_value=[]):
+                try:
+                    ssd.maybe_escalate(notify_fn=None, escalation_cooldown_sec=0.0)
+                except Exception as e:
+                    self.fail(f"maybe_escalate raised {e} with no notify_fn")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. check_infra_prereqs — pre-wave kubeport + swap health check
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestCheckInfraPrereqs(unittest.TestCase):
+
+    def _good_pressure(self):
+        return {
+            "phys_total_gb": 16.0, "phys_used_gb": 8.0,
+            "swap_used_gb": 1.0, "load_avg_1m": 3.0,
+        }
+
+    def _high_swap_pressure(self):
+        return {
+            "phys_total_gb": 16.0, "phys_used_gb": 15.0,
+            "swap_used_gb": 15.0, "load_avg_1m": 20.0,
+        }
+
+    def test_ok_when_no_cluster_needed_low_swap(self):
+        with patch.object(pg, "get_memory_pressure", return_value=self._good_pressure()):
+            ok, issues = pg.check_infra_prereqs(needs_cluster=False)
+        self.assertTrue(ok)
+        self.assertEqual(issues, [])
+
+    def test_fails_when_high_swap(self):
+        with patch.object(pg, "get_memory_pressure", return_value=self._high_swap_pressure()):
+            ok, issues = pg.check_infra_prereqs(needs_cluster=False, swap_limit_gb=12.0)
+        self.assertFalse(ok)
+        self.assertTrue(any("swap=" in i for i in issues))
+
+    def test_fails_when_kubeport_unreachable(self):
+        with patch.object(pg, "get_memory_pressure", return_value=self._good_pressure()):
+            with patch("process_guard.socket.create_connection", side_effect=OSError("refused")):
+                ok, issues = pg.check_infra_prereqs(
+                    needs_cluster=True,
+                    kubeport_host="127.0.0.1",
+                    kubeport_port=6443,
+                )
+        self.assertFalse(ok)
+        self.assertTrue(any("kubeport" in i for i in issues))
+
+    def test_ok_when_kubeport_reachable(self):
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        with patch.object(pg, "get_memory_pressure", return_value=self._good_pressure()):
+            with patch("process_guard.socket.create_connection", return_value=mock_conn):
+                ok, issues = pg.check_infra_prereqs(needs_cluster=True)
+        self.assertTrue(ok)
+        self.assertEqual(issues, [])
+
+    def test_multiple_issues_reported(self):
+        """Both high swap and unreachable kubeport should both appear in issues."""
+        with patch.object(pg, "get_memory_pressure", return_value=self._high_swap_pressure()):
+            with patch("process_guard.socket.create_connection", side_effect=OSError("refused")):
+                ok, issues = pg.check_infra_prereqs(
+                    needs_cluster=True,
+                    swap_limit_gb=12.0,
+                )
+        self.assertFalse(ok)
+        self.assertEqual(len(issues), 2)
+        self.assertTrue(any("swap=" in i for i in issues))
+        self.assertTrue(any("kubeport" in i for i in issues))
+
+    def test_returns_tuple(self):
+        with patch.object(pg, "get_memory_pressure", return_value=self._good_pressure()):
+            result = pg.check_infra_prereqs(needs_cluster=False)
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 2)
+
+    def test_no_cluster_skips_kubeport_check(self):
+        """When needs_cluster=False, kubeport should not be checked."""
+        with patch.object(pg, "get_memory_pressure", return_value=self._good_pressure()):
+            with patch("process_guard.socket.create_connection") as mock_conn:
+                ok, _ = pg.check_infra_prereqs(needs_cluster=False)
+        mock_conn.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
