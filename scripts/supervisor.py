@@ -1019,6 +1019,163 @@ class GoldenPRHarness:
         conn.close()
 
 
+# ─── Hidden-Gates Runner ─────────────────────────────────────────────────────
+
+
+class HiddenGateRunner:
+    """Loads and executes held-out verification scripts from a hidden directory.
+
+    Key isolation property: the directory path is NEVER included in any worker
+    prompt, so workers cannot see or infer the gate assertions at runtime.
+    Scripts are executed by the supervisor after the worker exits rc=0,
+    before the wave is marked DONE.
+
+    Script conventions:
+    - ``.sh`` scripts: called with wave_id as $1, work_dir as $2
+    - ``.py`` scripts: called with ``--wave-id WAVE_ID --work-dir WORK_DIR``
+    - Exit 0 = PASS; any non-zero = FAIL
+    - stdout/stderr on failure is returned as actionable feedback to the retry hint
+
+    Files whose names start with ``_`` are skipped (use as helpers/fixtures).
+    """
+
+    def __init__(self, gates_dir: Path, timeout_sec: float = 60.0):
+        self.gates_dir = Path(gates_dir)
+        self.timeout_sec = timeout_sec
+
+    def _discover_scripts(self) -> list:
+        if not self.gates_dir.is_dir():
+            return []
+        return sorted(
+            p for p in self.gates_dir.iterdir()
+            if p.is_file() and p.suffix in {".py", ".sh"} and not p.name.startswith("_")
+        )
+
+    def _run_one(self, script: Path, wave_id: str, work_dir: Path) -> tuple:
+        """Execute one gate script. Returns (passed, detail)."""
+        if script.suffix == ".py":
+            cmd = [sys.executable, str(script), "--wave-id", wave_id, "--work-dir", str(work_dir)]
+        else:
+            cmd = ["bash", str(script), wave_id, str(work_dir)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_sec,
+                stdin=subprocess.DEVNULL,
+            )
+            output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            if proc.returncode == 0:
+                return True, output[:200] if output else "ok"
+            return False, output[:400] if output else f"exit rc={proc.returncode}"
+        except subprocess.TimeoutExpired:
+            return False, f"timed out after {self.timeout_sec:.0f}s"
+        except Exception as exc:
+            return False, f"error launching script: {exc}"
+
+    def run(self, wave_id: str, work_dir: Path) -> tuple:
+        """Run all hidden gate scripts. Returns (all_passed: bool, feedback: str)."""
+        scripts = self._discover_scripts()
+        if not scripts:
+            return True, f"hidden-gates: no scripts in {self.gates_dir.name!r} (vacuous PASS)"
+        results = []
+        all_passed = True
+        for script in scripts:
+            passed, detail = self._run_one(script, wave_id, work_dir)
+            results.append(f"[{script.name}] {'PASS' if passed else 'FAIL'}: {detail}")
+            if not passed:
+                all_passed = False
+        feedback = "; ".join(results)
+        return all_passed, f"hidden-gates({len(scripts)} scripts): {feedback}"
+
+
+# ─── Adversarial Blind Critic Gate ───────────────────────────────────────────
+
+
+class AdversarialBlindCritic:
+    """Independent critic gate that evaluates wave output without seeing worker internals.
+
+    'Blind' isolation: the critic receives ONLY the wave task description and
+    final output artifacts — never the full internal prompt, provider chain
+    context, retry hints, guardrails, or worker intermediate reasoning.
+    This prevents the critic from being captured by the same reasoning path
+    as the worker.
+
+    The critic must output exactly one of::
+
+        VERDICT: APPROVE
+        VERDICT: REJECT: <exact gap or missing proof>
+
+    A REJECT response forces RETRY with the actionable gap as the retry hint.
+    Fail-open: if all reviewer commands fail (binary error or timeout), the
+    verdict defaults to APPROVE so the wave is not blocked indefinitely.
+    """
+
+    def __init__(self, reviewer_cmds: list, timeout_sec: float = 180.0):
+        self.reviewer_cmds = reviewer_cmds
+        self.timeout_sec = timeout_sec
+
+    def evaluate(
+        self,
+        wave_id: str,
+        task_title: str,
+        task_summary: str,
+        evidence_text: str,
+    ) -> tuple:
+        """Evaluate wave completion evidence.
+
+        Returns ``(approved: bool, reason: str, binary_error: bool)``.
+
+        - ``approved=True``  → wave may proceed to DONE
+        - ``approved=False, binary_error=False`` → explicit REJECT (retry with reason)
+        - ``approved=False, binary_error=True``  → all critics unavailable (fail-open)
+        """
+        critic_prompt = (
+            "You are an Independent Adversarial Blind Critic. "
+            "You have NOT seen the worker's internal reasoning, plan, or provider context. "
+            "Your ONLY job is to compare the wave task requirements against "
+            "the actual evidence and determine if ALL deliverables are complete "
+            "with real proof (commits, file paths, measured numbers, test results "
+            "— not placeholders or future promises).\n\n"
+            "## RULES\n"
+            "- Default to REJECT unless every deliverable has concrete evidence.\n"
+            "- Do NOT accept 'will do later', 'planned', 'TODO', or vague claims.\n"
+            "- Your final line MUST be exactly one of:\n"
+            "  VERDICT: APPROVE\n"
+            "  VERDICT: REJECT: <exact missing proof or gap>\n\n"
+            f"## TASK ({wave_id}): {task_title}\n{task_summary[:2000]}\n\n"
+            f"## EVIDENCE\n{evidence_text[:6000]}\n"
+        )
+        for cmd in self.reviewer_cmds:
+            try:
+                proc = subprocess.run(
+                    list(cmd) + [critic_prompt],
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    check=False,
+                )
+                output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            except subprocess.TimeoutExpired:
+                continue
+            except Exception:
+                continue
+
+            if proc.returncode != 0 and "VERDICT:" not in output.upper():
+                continue
+            if re.search(r"VERDICT:\s*APPROVE\b", output, re.IGNORECASE):
+                return True, "Blind Critic APPROVE", False
+            m = re.search(r"VERDICT:\s*REJECT[:\s]*(.*)", output, re.IGNORECASE)
+            if m:
+                reason = m.group(1).strip()[:500]
+                return False, f"Blind Critic REJECT: {reason}", False
+
+        return True, "Blind Critic unavailable (all engines failed — fail-open)", True
+
+
 # ─── SQLite wave state machine ──────────────────────────────────────────────
 
 class WaveStateMachine:
@@ -1677,10 +1834,16 @@ def main() -> int:
     parser.add_argument("--trajectory", nargs="?", const="", metavar="WAVE_ID", help="Print trajectory telemetry summary (optionally for a single wave)")
     parser.add_argument("--scorecard", nargs="?", const="", metavar="WAVE_ID", help="Print pass^k consistency scorecard (optionally for a single wave)")
     parser.add_argument("--export-trajectory", nargs=2, metavar=("WAVE_ID", "OUT_PATH"), help="Export trajectory events for a wave as JSONL")
+    parser.add_argument("--hidden-gates-dir", default="", metavar="PATH", help="Directory of held-out verification scripts (never shown to workers)")
     args = parser.parse_args()
 
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     sm = WaveStateMachine(DB_PATH)
+
+    hidden_gate_runner: Optional[HiddenGateRunner] = None
+    if args.hidden_gates_dir:
+        hidden_gate_runner = HiddenGateRunner(Path(args.hidden_gates_dir))
+        log(f"Hidden gates dir: {args.hidden_gates_dir}")
 
     if args.remember:
         fid = sm.remember_fact(args.remember[0], args.remember[1], wave_id=args.wave)
@@ -1869,14 +2032,41 @@ def main() -> int:
                     detail=f"ok={exp_ok}, checked={len(exp_details)}",
                 )
 
+            # Hidden gate scripts — workers never see this directory
+            if ok and hidden_gate_runner is not None:
+                hg_ok, hg_note = hidden_gate_runner.run(wave_id, WORK_DIR)
+                scorecard.record_event(wave_id, "hidden_gate", detail=hg_note[:200], error=not hg_ok)
+                if not hg_ok:
+                    vnote = f"{vnote}; HIDDEN GATE FAIL: {hg_note}"
+                    ok = False
+                else:
+                    vnote = f"{vnote}; {hg_note}"
+
+            # Adversarial Blind Critic — sees only task + evidence, never worker internals
             if ok and PROVIDERS_REVIEWER:
-                rev_ok, rev_note = run_cross_model_review_gate(
-                    wave_id,
-                    WORK_DIR / f"HANDOFF_{wave_id}.md",
-                    PROVIDERS_REVIEWER[0]["cmd"],
+                critic = AdversarialBlindCritic(
+                    reviewer_cmds=[PROVIDERS_REVIEWER[0]["cmd"]],
                 )
-                ok = rev_ok
-                vnote = f"{vnote}; {rev_note}"
+                handoff_path = WORK_DIR / f"HANDOFF_{wave_id}.md"
+                evidence = (
+                    handoff_path.read_text(encoding="utf-8", errors="replace")[:8000]
+                    if handoff_path.exists()
+                    else "(no handoff file found)"
+                )
+                blind_ok, blind_reason, blind_err = critic.evaluate(
+                    wave_id,
+                    wave.get("title", wave_id),
+                    wave.get("prompt", "")[:2000],
+                    evidence,
+                )
+                scorecard.record_event(
+                    wave_id, "blind_critic", detail=blind_reason[:200], error=not blind_ok
+                )
+                if not blind_ok and not blind_err:
+                    vnote = f"{vnote}; {blind_reason}"
+                    ok = False
+                else:
+                    vnote = f"{vnote}; {blind_reason}"
             if ok:
                 sm.mark_done(wave_id, engine, f"{vnote} ({elapsed:.1f}m)")
                 scorecard.record_event(wave_id, "wave_done", detail=vnote)

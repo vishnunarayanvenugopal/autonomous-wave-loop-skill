@@ -1,6 +1,6 @@
 # Autonomous Wave Loop — Overnight Autonomous Coding Agent Supervisor
 
-[![Tests: 365 passing](https://img.shields.io/badge/tests-365%20passing-brightgreen)](#)
+[![Tests: 418 passing](https://img.shields.io/badge/tests-418%20passing-brightgreen)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](#license)
 [![Python 3.9+ stdlib-only](https://img.shields.io/badge/python-3.9%2B%20stdlib--only-informational)](#)
 [![State: SQLite WAL](https://img.shields.io/badge/state-SQLite%20WAL-orange)](#)
@@ -97,6 +97,8 @@ flowchart TD
 | Component | File | Role |
 |:---|:---|:---|
 | Wave Supervisor | `scripts/supervisor.py` | SQLite state machine, gate verifier, provider switcher |
+| **Hidden Gates** | `scripts/supervisor.py` | `HiddenGateRunner`: held-out scripts workers never see; run after rc=0 before DONE |
+| **Blind Critic** | `scripts/supervisor.py` | `AdversarialBlindCritic`: independent critic sees task+evidence only; REJECT→RETRY |
 | Observer & Kicker | `scripts/observer_kicker.py` | Time profiler, child killer, freeze kicker, LLM check-in |
 | Provider Router | `scripts/provider_router.py` | Failover, cooldowns, mtime-stall detection |
 | Notifications | `scripts/notify_human.py` | Cross-platform desktop alerts (macOS/Linux), rate-limited, headless-safe |
@@ -127,6 +129,7 @@ flowchart TD
 | `--recall [TOPIC]` | Recall stored facts; omit `TOPIC` to list all topics |
 | `--wave WAVE_ID` | Tag a `--remember` fact with a specific wave ID |
 | `--park-decision WAVE_ID QUESTION DEFAULT_TAKEN` | Park a non-blocking decision for async review |
+| `--hidden-gates-dir PATH` | Directory of held-out verification scripts (never shown to workers; run after rc=0) |
 
 ### `scripts/secret_manager.py`
 
@@ -280,6 +283,15 @@ to pending waves to reduce that bucket in future waves.
 - **Cross-Model Review Gate & CLI Dashboard (`v1.2.0`)**: Optional independent
   critic CLI (`PROVIDERS_REVIEWER`) requiring `VERDICT: PASS` before `DONE`,
   plus `supervisor.py --dashboard`.
+- **Hidden-Gates Runner (`v1.5.0`)**: `--hidden-gates-dir` loads held-out `.py`/`.sh`
+  verification scripts that workers never see in their context. Runs after `rc=0`
+  before marking DONE; any failure becomes an actionable RETRY hint. Files prefixed
+  with `_` are skipped (use as helpers).
+- **Adversarial Blind Critic (`v1.5.0`)**: `AdversarialBlindCritic` runs after the
+  contract and hidden-gate checks. The critic receives only the wave task description
+  + final evidence artifacts — never internal prompts, guardrails, or retry context.
+  `VERDICT: REJECT` forces RETRY with the exact gap; fail-open if all reviewer
+  engines are unavailable.
 - **SIGHUP immunity**: Supervisor and observer set `signal.SIG_IGN` for SIGHUP
   and spawn worker subprocesses with `start_new_session=True` to survive PTY
   teardown.

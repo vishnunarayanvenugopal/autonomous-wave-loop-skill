@@ -1,6 +1,6 @@
 ---
 name: autonomous-wave-loop
-version: v1.4.0
+version: v1.5.0
 description: >
   Orchestrates multi-hour, overnight, or iterative autonomous coding agent
   loops using a durable SQLite wave state machine with observer/kicker daemons,
@@ -41,7 +41,7 @@ description: >
 ## Capability Index (Machine-Scannable)
 
 **Skill name:** `autonomous-wave-loop`  
-**Version:** v1.4.0  
+**Version:** v1.5.0  
 **Language:** Python 3.9+ (stdlib only — no pip install required)  
 **State store:** SQLite (WAL mode, crash-safe)  
 **Platforms:** macOS (launchd + caffeinate) · Linux (systemd + systemd-inhibit)
@@ -80,6 +80,8 @@ description: >
 | **OTel span exporter** | `WaveSpanExporter` in `scripts/otel_exporter.py` | gen_ai.* OTLP JSON per wave/tool; HTTP or JSONL; Arize Phoenix & Langfuse |
 | **Policy gate** | `PolicyGate` in `scripts/policy_gate.py` | allow/deny/require_approval JSON rules; OPA CLI hook; Decision Parking Lot |
 | **Adaptive scaler** | `AdaptiveWorkerScaler` in `scripts/adaptive_scaler.py` | CPU/swap-based scale 1→N; repo-disjoint ResourceLockScheduler; OOMReaper |
+| **Hidden-gates runner** | `HiddenGateRunner` in `scripts/supervisor.py` | Held-out `.py`/`.sh` scripts workers never see; `--hidden-gates-dir`; run after rc=0; FAIL→RETRY with actionable feedback |
+| **Adversarial Blind Critic** | `AdversarialBlindCritic` in `scripts/supervisor.py` | Independent critic sees task+evidence only (no worker internals); `VERDICT: REJECT`→RETRY; fail-open on binary errors |
 
 ### CLI reference (`python3 scripts/supervisor.py`)
 
@@ -92,6 +94,7 @@ description: >
 | `--recall [TOPIC]` | Recall stored facts; omit `TOPIC` to list all |
 | `--wave WAVE_ID` | Tag a `--remember` fact with a specific wave ID |
 | `--park-decision WAVE_ID QUESTION DEFAULT_TAKEN` | Park a non-blocking decision for async review |
+| `--hidden-gates-dir PATH` | Directory of held-out `.py`/`.sh` gate scripts (never shown to workers); run after rc=0 before DONE |
 
 ### CLI reference (`python3 scripts/trajectory.py`)
 
